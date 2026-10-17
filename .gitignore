@@ -1,0 +1,5 @@
+node_modules/
+.onevizion/cache/
+.DS_Store
+*.log
+.env*
