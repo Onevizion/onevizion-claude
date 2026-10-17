@@ -1,12 +1,12 @@
 // ov_status: what instance this project targets, whether a token is available (never its value),
 // what is cached locally, and optionally whether the token works.
 
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { hostCacheDir, readManifest } from './cache.ts';
 import { INSTANCE_FILE, redact, type ResolvedConfig } from './config.ts';
 import { OvClient, OvHttpError } from './http.ts';
 
-export const CACHE_DIR = join('.onevizion', 'cache');
+/** How old a sync may get before status suggests refreshing it. */
+export const STALE_DAYS = 14;
 
 export interface StatusReport {
   project_dir: string;
@@ -34,20 +34,12 @@ export interface StatusReport {
   next_steps: string[];
 }
 
-function readManifest(path: string): unknown | undefined {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    return undefined;
-  }
-}
-
 export async function buildStatus(
   cfg: ResolvedConfig,
-  opts: { checkAuth: boolean; fetchImpl?: typeof fetch },
+  opts: { checkAuth: boolean; fetchImpl?: typeof fetch; setTokenCommand?: string },
 ): Promise<StatusReport> {
-  const cachePath = cfg.host ? join(cfg.projectDir, CACHE_DIR, cfg.host) : null;
-  const manifest = cachePath ? readManifest(join(cachePath, 'manifest.json')) : undefined;
+  const cachePath = cfg.host ? hostCacheDir(cfg.projectDir, cfg.host) : null;
+  const manifest = cachePath ? readManifest(cachePath) : undefined;
 
   const report: StatusReport = {
     project_dir: cfg.projectDir,
@@ -68,7 +60,9 @@ export async function buildStatus(
     report.next_steps.push(`Create ${INSTANCE_FILE} with {"url": "https://<instance>.onevizion.com"}, or set the plugin's default_url option.`);
   } else if (!cfg.token) {
     report.next_steps.push(
-      `No API token for ${cfg.host}. Provide one via any source in token.lookup_order; never paste a token into the chat.`,
+      `No API token for ${cfg.host}. The user must store one themselves, never in the chat` +
+        (opts.setTokenCommand ? `, e.g. by running in their own terminal: ${opts.setTokenCommand} ${cfg.host}` : '') +
+        '. Any source in token.lookup_order works.',
     );
   }
 
@@ -85,8 +79,13 @@ export async function buildStatus(
     }
   }
 
-  if (cfg.url && cfg.token && !report.cache.synced) {
-    report.next_steps.push('Nothing cached yet. Sync arrives in Phase 1 (ov_sync).');
+  if (cfg.url && cfg.token) {
+    if (!manifest) {
+      report.next_steps.push('Nothing cached yet: run ov_sync.');
+    } else {
+      const ageDays = (Date.now() - Date.parse(manifest.updated_at)) / 86_400_000;
+      if (ageDays > STALE_DAYS) report.next_steps.push(`Cache is ${Math.floor(ageDays)} days old: consider ov_sync.`);
+    }
   }
   return report;
 }

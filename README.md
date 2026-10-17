@@ -5,33 +5,62 @@ A Claude Code plugin that gives Claude what the
 It provides a local, searchable copy of a OneVizion instance's DDL, Trackor schema, and REST API
 spec, plus the OneVizion PL/SQL, API, and widget coding guides.
 
-**Status:** Phase 0 scaffold. The only tool so far is `ov_status`. See [PLAN.md](PLAN.md).
+**Status:** v0.2.0, Phase 1 in progress. Connect and sync work; the lookup tools and coding guides
+are next. See [PLAN.md](PLAN.md).
 
-## Install
+## Install (once per person)
 
-```
-/plugin install onevizion --marketplace Onevizion/onevizion-claude
-```
+The repo is private, so you need read access to it and to be signed in to GitHub with git
+credentials (`gh auth login` is enough).
 
-When you enable the plugin, it asks for an optional **default URL** and **API token**
-(`access:secret`). The token is stored in your OS credential store.
-
-## Point a project at an instance
-
-Commit `.onevizion/instance.json` in the repo where you write OneVizion code:
-
-```json
-{ "url": "https://yourinstance.onevizion.com" }
+```bash
+claude plugin marketplace add Onevizion/onevizion-claude
 ```
 
-Never put a token in that file. The server looks for the token in this order:
+```bash
+claude plugin install onevizion@onevizion
+```
+
+Start a new Claude Code session after installing.
+
+To update later:
+
+```bash
+claude plugin marketplace update onevizion
+```
+
+```bash
+claude plugin update onevizion@onevizion
+```
+
+## Set up a project
+
+In a Claude Code session opened in the repo where you write OneVizion code, run:
+
+```
+/onevizion:connect https://yourinstance.onevizion.com
+```
+
+This command:
+
+1. Writes `.onevizion/instance.json`, which holds the URL only. Commit it.
+2. Adds `.onevizion/cache/` to `.gitignore`.
+3. Gives you a command to run **in your own terminal** that stores the API token (`access:secret`).
+   The token is entered hidden and checked against the instance. It is saved to
+   `~/.config/onevizion/hosts.json` with mode 600, and it never goes through the chat.
+4. Verifies the token and runs the first sync into `.onevizion/cache/<host>/`.
+
+Afterwards you can run:
+
+- `/onevizion:sync [ddl] [scheme] [apidefinition]` to refresh the cache.
+- `/onevizion:status` to show the instance, token health, and cache age.
+
+The server looks for a token in this order:
 
 1. The env var `OV_TOKEN_<HOST>`, e.g. `OV_TOKEN_YOURINSTANCE_ONEVIZION_COM`.
-2. `~/.config/onevizion/hosts.json` (mode 600):
-   `{"hosts": {"yourinstance.onevizion.com": {"token": "access:secret"}}}`
-3. The plugin's `api_token` option. This is used only when the instance matches its `default_url`.
-
-Add `.onevizion/cache/` to the repo's `.gitignore`.
+2. `~/.config/onevizion/hosts.json`, which is what the set-token command writes.
+3. The plugin's `api_token` option (`/plugin` → onevizion → *Configure options*). This is used only
+   for its own `default_url` host.
 
 ## Develop
 
@@ -39,8 +68,10 @@ Add `.onevizion/cache/` to the repo's `.gitignore`.
 cd plugins/onevizion/server && npm ci && npm test && npm run build
 ```
 
-`dist/index.mjs` is committed so that installs need no `npm install`. Rebuild and commit it with every
-change under `src/`. To try the working copy:
+`dist/` is committed so that installs need no `npm install`. Rebuild and commit it with every change
+under `src/`, and bump `version` in `plugin.json` (users only receive updates when it changes).
+
+To try the working copy:
 
 ```bash
 claude --plugin-dir ./plugins/onevizion

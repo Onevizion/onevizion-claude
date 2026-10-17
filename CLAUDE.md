@@ -17,8 +17,9 @@ and skills. The design and phases are in [PLAN.md](PLAN.md). Keep PLAN.md curren
   `node ${CLAUDE_PLUGIN_ROOT}/server/dist/index.mjs`.
 - `npm test` uses node:test with `--experimental-strip-types`. Keep the source erasable-syntax
   only (no enums or parameter properties), and import sibling files with `.ts` extensions.
-- `npm run build` typechecks and then esbuild-bundles to `dist/index.mjs`. **Commit dist with every
-  src change.** Pin deps exactly. Do not add a `package.json` at the plugin root, because Claude Code
+- `npm run build` typechecks and then esbuild-bundles to `dist/index.mjs` (the MCP server) and
+  `dist/set-token.mjs` (the user-run token CLI). **Commit dist with every src change, and bump
+  `version` in plugin.json.** The build injects that version into the server. Pin deps exactly. Do not add a `package.json` at the plugin root, because Claude Code
   would auto-install from it.
 - Check the result with `claude plugin validate .` and `claude --plugin-dir ./plugins/onevizion mcp list`.
 

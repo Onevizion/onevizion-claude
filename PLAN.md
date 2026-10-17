@@ -227,10 +227,19 @@ for the rest.
       and keychain storage. Then call `ov_status` with `check_auth: true` against OneTeam.
 
 ### Phase 1: Read-only MVP (DDL, scheme, API)
-- [ ] Port the HTTP client (Bearer `access:secret`, 401 handling, abort) and endpoints #1–#4.
-- [ ] Cache writer: atomic swap, pretty-printed JSON, `manifest.json`, `.gitignore` guard.
+- [x] `/onevizion:connect`, `/onevizion:sync`, and `/onevizion:status` skills, plus the
+      `ov_connect` and `ov_sync` tools (v0.2.0, 2026-10-17). Connect was pulled forward from the
+      skills item below. Tokens are stored by `server/dist/set-token.mjs`, which the user runs in
+      their own terminal. It reads the token hidden, verifies it against the instance, then writes
+      `~/.config/onevizion/hosts.json` with mode 600.
+- [x] Port the HTTP client (Bearer `access:secret`, 401 handling, timeout) and endpoints #1–#4.
+- [x] Cache writer: per-category atomic swap, pretty-printed JSON, `manifest.json`, and a
+      `.gitignore` guard (the repo `.gitignore` entry plus a self-ignoring `.onevizion/cache/.gitignore`).
+- [ ] Live sync against OneTeam and compare the counts with the 2026-10-06 export (1,607 DDL files,
+      166 types, 116 path files).
+- [ ] SessionStart hook (instance + cache age + Node check).
 - [ ] Lookup tools: `ov_search`, `ov_trackor_type`, `ov_field`, `ov_db_object`, `ov_api_endpoint`.
-- [ ] Import and adapt the guides into the three skills; add the connect/sync/status skills and the SessionStart hook.
+- [ ] Import and adapt the guides into the three skills.
 - [ ] Tests: unit tests against **synthetic** fixtures (do not commit OneTeam data), plus a live
       smoke test against OneTeam behind an env flag.
 - [ ] Dogfood: write a real Rule and a DB package on OneTeam with Claude and compare the result

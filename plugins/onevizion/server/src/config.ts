@@ -61,7 +61,8 @@ function optionValue(raw: string | undefined): string | null {
 export function normalizeUrl(raw: string): { url: string; host: string } {
   const parsed = new URL(raw.trim());
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`unsupported protocol ${parsed.protocol}`);
+    // Don't echo the input: a pasted access:secret token parses as protocol "access:".
+    throw new Error('URL must start with https:// or http://');
   }
   return { url: `${parsed.protocol}//${parsed.host}`, host: parsed.host.toLowerCase() };
 }

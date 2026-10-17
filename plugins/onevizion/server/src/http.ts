@@ -1,5 +1,6 @@
 // Minimal OneVizion REST client. Auth matches onevizion-ide's HttpClient:
-// `Authorization: Bearer <access:secret>` (raw, not base64).
+// `Authorization: Bearer <access:secret>` (raw, not base64), and `accept: application/json` on
+// every request, ZIP endpoints included, because that is what the instance is known to accept.
 
 import { redact } from './config.ts';
 
@@ -19,6 +20,8 @@ export interface OvClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+export type QueryParams = Array<[string, string]>;
+
 export class OvClient {
   private readonly url: string;
   private readonly token: string;
@@ -28,12 +31,12 @@ export class OvClient {
   constructor(opts: OvClientOptions) {
     this.url = opts.url.replace(/\/+$/, '');
     this.token = opts.token;
-    this.timeoutMs = opts.timeoutMs ?? 60_000;
+    this.timeoutMs = opts.timeoutMs ?? 120_000;
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
-  async getJson(endpoint: string): Promise<unknown> {
-    const res = await this.request(endpoint, { accept: 'application/json' });
+  async getJson(endpoint: string, query?: QueryParams): Promise<unknown> {
+    const res = await this.request(endpoint, query);
     const text = await res.text();
     try {
       return JSON.parse(text);
@@ -42,11 +45,17 @@ export class OvClient {
     }
   }
 
-  private async request(endpoint: string, headers: Record<string, string>): Promise<Response> {
+  async getBytes(endpoint: string): Promise<Uint8Array> {
+    const res = await this.request(endpoint);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  private async request(endpoint: string, query?: QueryParams): Promise<Response> {
+    const qs = query && query.length ? `?${new URLSearchParams(query).toString()}` : '';
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.url}${endpoint}`, {
-        headers: { ...headers, Authorization: `Bearer ${this.token}` },
+      res = await this.fetchImpl(`${this.url}${endpoint}${qs}`, {
+        headers: { accept: 'application/json', Authorization: `Bearer ${this.token}` },
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (e) {
