@@ -1,0 +1,25 @@
+{
+  "name": "onevizion",
+  "version": "0.1.0",
+  "description": "Download a OneVizion instance's DDL, Trackor schema and REST API spec so Claude can write correct PL/SQL, Rules and API clients for it.",
+  "author": {
+    "name": "OneVizion"
+  },
+  "repository": "https://github.com/Onevizion/onevizion-claude",
+  "keywords": ["onevizion", "plsql", "oracle", "trackor"],
+  "userConfig": {
+    "default_url": {
+      "type": "string",
+      "title": "Default OneVizion URL",
+      "description": "Instance used when a project has no .onevizion/instance.json, e.g. https://yourinstance.onevizion.com",
+      "required": false
+    },
+    "api_token": {
+      "type": "string",
+      "title": "API token for the default URL",
+      "description": "OneVizion API token in access:secret form. Stored in your OS credential store, never in settings files.",
+      "sensitive": true,
+      "required": false
+    }
+  }
+}

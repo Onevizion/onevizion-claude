@@ -11,6 +11,17 @@ and skills. The design and phases are in [PLAN.md](PLAN.md). Keep PLAN.md curren
   It is internal tenant data. **Never commit it, or anything derived from it, as test fixtures.**
   Use synthetic fixtures.
 
+## Layout and build
+- The marketplace is `.claude-plugin/marketplace.json`, and the plugin is `plugins/onevizion/`.
+- The MCP server is `plugins/onevizion/server/`. It is TypeScript, run via `.mcp.json` as
+  `node ${CLAUDE_PLUGIN_ROOT}/server/dist/index.mjs`.
+- `npm test` uses node:test with `--experimental-strip-types`. Keep the source erasable-syntax
+  only (no enums or parameter properties), and import sibling files with `.ts` extensions.
+- `npm run build` typechecks and then esbuild-bundles to `dist/index.mjs`. **Commit dist with every
+  src change.** Pin deps exactly. Do not add a `package.json` at the plugin root, because Claude Code
+  would auto-install from it.
+- Check the result with `claude plugin validate .` and `claude --plugin-dir ./plugins/onevizion mcp list`.
+
 ## Rules
 - API tokens (`access:secret`) must never appear in tool output, logs, the cache, or committed files.
 - Phase 1 is read-only. Any write endpoint (`components/imports/run`, `sql/test`) needs a dry run

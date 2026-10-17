@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "onevizion": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server/dist/index.mjs"],
+      "env": {
+        "OV_DEFAULT_URL": "${user_config.default_url}",
+        "OV_DEFAULT_TOKEN": "${user_config.api_token}"
+      }
+    }
+  }
+}

@@ -219,10 +219,12 @@ for the rest.
 ### Phase 0: Scaffold
 - [x] Settle the open decisions (2026-10-17).
 - [ ] Create the GitHub repo (an org owner creates it, then grants devops admin).
-- [ ] Add the marketplace + plugin skeleton, `plugin.json` with `userConfig`, and an empty MCP server
-      that answers `ov_status`.
-- [ ] Get `claude plugin validate` passing. Install from a local path and confirm the token prompt
-      and the server start.
+- [x] Add the marketplace + plugin skeleton, `plugin.json` with `userConfig`, and an MCP server
+      that answers `ov_status`, with the D3 token resolution and redaction built in (16 unit tests).
+- [x] `claude plugin validate` passes for both the marketplace and the plugin.
+      `claude --plugin-dir ./plugins/onevizion mcp list` shows the server connected (2026-10-17).
+- [ ] Install through `/plugin marketplace add` and confirm the interactive `userConfig` prompt
+      and keychain storage. Then call `ov_status` with `check_auth: true` against OneTeam.
 
 ### Phase 1: Read-only MVP (DDL, scheme, API)
 - [ ] Port the HTTP client (Bearer `access:secret`, 401 handling, abort) and endpoints #1–#4.
