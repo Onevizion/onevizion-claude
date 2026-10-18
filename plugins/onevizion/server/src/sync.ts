@@ -15,6 +15,7 @@ import {
   type CategoryManifest,
   type Manifest,
 } from './cache.ts';
+import { syncComponents } from './components.ts';
 import { OvHttpError, type OvClient } from './http.ts';
 
 export const DDL_SUBCATEGORIES = ['tables', 'views', 'types', 'package_specs', 'package_bodies'] as const;
@@ -208,6 +209,7 @@ const SYNCERS: Record<Category, (c: OvClient, w: CategoryWriter) => Promise<Cate
   ddl: syncDdl,
   scheme: syncScheme,
   apidefinition: syncApiDefinition,
+  components: syncComponents,
 };
 
 export interface SyncOutcome {

@@ -9,6 +9,8 @@ import { OvClient, OvHttpError } from './http.ts';
 import { connectProject } from './project.ts';
 import { buildStatus } from './status.ts';
 import { syncAll } from './sync.ts';
+import { openBrowser, startTokenPage, type TokenPage } from './token-page.ts';
+import { saveToken, verifyToken } from './token-store.ts';
 
 declare const __OV_VERSION__: string;
 const VERSION = typeof __OV_VERSION__ === 'string' ? __OV_VERSION__ : '0.0.0-dev';
@@ -74,12 +76,80 @@ server.registerTool(
       {
         connected: result,
         token: status.token,
-        set_token_command: `${SET_TOKEN_COMMAND} ${result.host}`,
+        ...(status.token.available ? {} : { next: 'Call ov_set_token to collect the token in the browser.', fallback_command: `${SET_TOKEN_COMMAND} ${result.host}` }),
         warnings: status.warnings,
         next_steps: status.next_steps,
       },
       cfg.token,
     );
+  },
+);
+
+let activePage: TokenPage | null = null;
+
+server.registerTool(
+  'ov_set_token',
+  {
+    title: 'Ask the user for their OneVizion API token',
+    description:
+      "Open a one-time page in the user's browser where they paste the API token for this project's instance. " +
+      'The page verifies it and saves it locally; the token never passes through Claude. Waits up to wait_seconds ' +
+      'for the user to finish. Tell the user a browser page is opening before calling this.',
+    inputSchema: {
+      wait_seconds: z.number().int().min(0).max(300).optional().describe('How long to wait for the user (default 120).'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  async ({ wait_seconds }) => {
+    const cfg = resolveConfig();
+    if (!cfg.url || !cfg.host) return { ...text('No instance configured for this project. Call ov_connect first.'), isError: true };
+    const { url, host } = cfg;
+
+    activePage?.close();
+    const page = await startTokenPage({
+      host,
+      url,
+      verify: (token) => verifyToken(url, token),
+      save: (token) => saveToken(host, token),
+    });
+    activePage = page;
+    const opened = openBrowser(page.pageUrl);
+
+    const waitMs = (wait_seconds ?? 120) * 1000;
+    const result = await Promise.race([
+      page.outcome,
+      new Promise<null>((r) => setTimeout(() => r(null), waitMs).unref()),
+    ]);
+    const fallback = `${SET_TOKEN_COMMAND} ${host}`;
+
+    if (result?.status === 'saved') {
+      const after = resolveConfig();
+      return text({
+        saved: true,
+        host,
+        detail: `Verified against ${host} (${result.trackorTypes} trackor types).`,
+        stored_in: result.storedIn,
+        ...(after.tokenSource !== 'hosts.json'
+          ? { warning: `A token from ${after.tokenSource} takes precedence over the one just saved (env ${after.tokenEnvVar}).` }
+          : {}),
+      });
+    }
+    if (result === null) {
+      return text({
+        saved: false,
+        page_url: page.pageUrl,
+        browser_opened: opened,
+        message:
+          'The page is still open (for up to 10 minutes). Ask the user to finish there, or to open page_url if no ' +
+          'browser window appeared, then call ov_status with check_auth.',
+        fallback_command: fallback,
+      });
+    }
+    return text({
+      saved: false,
+      message: result.status === 'expired' ? 'The page expired.' : 'The page was closed after too many failed attempts.',
+      fallback_command: fallback,
+    });
   },
 );
 
@@ -90,11 +160,12 @@ server.registerTool(
     description:
       "Download the instance's artifacts into .onevizion/cache/<host>/ for searching and reading: " +
       'ddl (Oracle tables, views, types, package specs, util package bodies), scheme (trackor types and their ' +
-      'fields), apidefinition (REST API v3 OpenAPI spec split per path). Replaces each category atomically. ' +
-      'Can take a minute or two. Read-only against the instance.',
+      'fields), apidefinition (REST API v3 OpenAPI spec split per path), components (this instance\'s own DB ' +
+      'packages, rules, reports and menu-app widgets, with index.json files per type). Replaces each category ' +
+      'atomically. Can take a few minutes. Does not change anything on the instance.',
     inputSchema: {
       categories: z
-        .array(z.enum(['ddl', 'scheme', 'apidefinition']))
+        .array(z.enum(['ddl', 'scheme', 'apidefinition', 'components']))
         .optional()
         .describe('Categories to refresh (default: all).'),
     },

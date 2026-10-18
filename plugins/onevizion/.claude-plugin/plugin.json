@@ -1,6 +1,6 @@
 {
   "name": "onevizion",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Download a OneVizion instance's DDL, Trackor schema and REST API spec so Claude can write correct PL/SQL, Rules and API clients for it.",
   "author": {
     "name": "OneVizion"

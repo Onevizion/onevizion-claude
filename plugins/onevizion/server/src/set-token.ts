@@ -1,15 +1,13 @@
-// Stores a OneVizion API token for one host in ~/.config/onevizion/hosts.json (mode 600).
+// Fallback for when the browser token page can't be used (e.g. an SSH session with no local browser):
+// stores a OneVizion API token for one host in ~/.config/onevizion/hosts.json (mode 600).
 // Run it yourself in a terminal; the token is read with echo off and never goes through Claude.
 //
 //   node set-token.mjs <host-or-url>            prompt for the token
 //   pbpaste | node set-token.mjs <host-or-url>  read it from stdin
 //   node set-token.mjs <host-or-url> --remove   delete the stored token
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
 import { HOSTS_FILE, isTokenShaped, normalizeUrl } from './config.ts';
-import { OvClient, OvHttpError } from './http.ts';
+import { removeToken, saveToken, verifyToken } from './token-store.ts';
 
 function usage(): never {
   console.error('usage: node set-token.mjs <host-or-url> [--remove]');
@@ -58,41 +56,29 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const target = args.find((a) => !a.startsWith('--'));
   if (!target) usage();
-  const remove = args.includes('--remove');
   const { url, host } = normalizeUrl(target.includes('://') ? target : `https://${target}`);
 
-  const path = join(homedir(), HOSTS_FILE);
-  let data: { hosts: Record<string, { token?: string }> } = { hosts: {} };
-  if (existsSync(path)) {
-    data = JSON.parse(readFileSync(path, 'utf8'));
-    data.hosts ??= {};
+  if (args.includes('--remove')) {
+    removeToken(host);
+    console.log(`Removed the token for ${host} from ~/${HOSTS_FILE}`);
+    return;
   }
 
-  if (remove) {
-    delete data.hosts[host];
-  } else {
-    const token = await readHidden(`API token for ${host} (access:secret, input hidden): `);
-    if (!isTokenShaped(token)) {
-      console.error('That does not look like an access:secret token. Nothing was saved.');
-      process.exit(1);
-    }
-    process.stdout.write(`Checking the token against ${url} ... `);
-    try {
-      await new OvClient({ url, token, timeoutMs: 30_000 }).getJson('/api/v3/schema/trackor_types');
-      console.log('OK');
-    } catch (e) {
-      console.log('FAILED');
-      const status = e instanceof OvHttpError ? e.status : 0;
-      console.error(status === 401 ? 'The instance rejected this token. Nothing was saved.' : `${(e as Error).message}. Nothing was saved.`);
-      process.exit(1);
-    }
-    data.hosts[host] = { ...data.hosts[host], token };
+  const token = await readHidden(`API token for ${host} (access:secret, input hidden): `);
+  if (!isTokenShaped(token)) {
+    console.error('That does not look like an access:secret token. Nothing was saved.');
+    process.exit(1);
   }
-
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-  chmodSync(path, 0o600);
-  console.log(remove ? `Removed the token for ${host} from ~/${HOSTS_FILE}` : `Saved the token for ${host} to ~/${HOSTS_FILE} (mode 600).`);
+  process.stdout.write(`Checking the token against ${url} ... `);
+  const check = await verifyToken(url, token);
+  if (!check.ok) {
+    console.log('FAILED');
+    console.error(`${check.reason} Nothing was saved.`);
+    process.exit(1);
+  }
+  console.log('OK');
+  saveToken(host, token);
+  console.log(`Saved the token for ${host} to ~/${HOSTS_FILE} (mode 600).`);
 }
 
 main().catch((e: Error) => {

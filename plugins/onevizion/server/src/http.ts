@@ -50,20 +50,42 @@ export class OvClient {
     return new Uint8Array(await res.arrayBuffer());
   }
 
-  private async request(endpoint: string, query?: QueryParams): Promise<Response> {
+  /** POST a JSON body and return the response as text (the component export answers with XML). */
+  async postJsonForText(endpoint: string, body: unknown, timeoutMs?: number): Promise<string> {
+    const res = await this.request(endpoint, undefined, { method: 'POST', body: JSON.stringify(body), timeoutMs });
+    return res.text();
+  }
+
+  private async request(
+    endpoint: string,
+    query?: QueryParams,
+    opts: { method?: 'GET' | 'POST'; body?: string; timeoutMs?: number } = {},
+  ): Promise<Response> {
+    const method = opts.method ?? 'GET';
     const qs = query && query.length ? `?${new URLSearchParams(query).toString()}` : '';
+    const headers: Record<string, string> = { accept: 'application/json', Authorization: `Bearer ${this.token}` };
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.url}${endpoint}${qs}`, {
-        headers: { accept: 'application/json', Authorization: `Bearer ${this.token}` },
-        signal: AbortSignal.timeout(this.timeoutMs),
+        method,
+        headers,
+        body: opts.body,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? this.timeoutMs),
       });
     } catch (e) {
-      throw new OvHttpError(0, redact(`GET ${endpoint} failed: ${(e as Error).message}`, this.token));
+      throw new OvHttpError(0, redact(`${method} ${endpoint} failed: ${(e as Error).message}`, this.token));
     }
     if (!res.ok) {
-      const hint = res.status === 401 ? ' (token rejected)' : res.status === 404 ? ' (endpoint not available on this instance)' : '';
-      throw new OvHttpError(res.status, `GET ${endpoint} -> HTTP ${res.status}${hint}`);
+      const hint =
+        res.status === 401
+          ? ' (token rejected)'
+          : res.status === 403
+            ? ' (this token lacks permission)'
+            : res.status === 404
+              ? ' (endpoint not available on this instance)'
+              : '';
+      throw new OvHttpError(res.status, `${method} ${endpoint} -> HTTP ${res.status}${hint}`);
     }
     return res;
   }

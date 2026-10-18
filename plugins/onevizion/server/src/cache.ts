@@ -9,8 +9,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const CACHE_DIR = join('.onevizion', 'cache');
 
-export type Category = 'ddl' | 'scheme' | 'apidefinition';
-export const CATEGORIES: readonly Category[] = ['ddl', 'scheme', 'apidefinition'];
+export type Category = 'ddl' | 'scheme' | 'apidefinition' | 'components';
+export const CATEGORIES: readonly Category[] = ['ddl', 'scheme', 'apidefinition', 'components'];
 
 export interface CategoryManifest {
   status: 'ok' | 'partial' | 'unsupported';

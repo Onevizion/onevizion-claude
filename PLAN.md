@@ -229,9 +229,11 @@ for the rest.
 ### Phase 1: Read-only MVP (DDL, scheme, API)
 - [x] `/onevizion:connect`, `/onevizion:sync`, and `/onevizion:status` skills, plus the
       `ov_connect` and `ov_sync` tools (v0.2.0, 2026-10-17). Connect was pulled forward from the
-      skills item below. Tokens are stored by `server/dist/set-token.mjs`, which the user runs in
-      their own terminal. It reads the token hidden, verifies it against the instance, then writes
-      `~/.config/onevizion/hosts.json` with mode 600.
+      skills item below. In v0.3.0 the token is collected by `ov_set_token`. It opens a one-time page on
+      127.0.0.1 in the user's browser that verifies the token and saves it to
+      `~/.config/onevizion/hosts.json` (mode 600). The page binds to loopback only, uses a secret
+      path, checks Host and Origin, and sets a strict CSP. `set-token.mjs` remains as the
+      terminal fallback for SSH or headless sessions.
 - [x] Port the HTTP client (Bearer `access:secret`, 401 handling, timeout) and endpoints #1–#4.
 - [x] Cache writer: per-category atomic swap, pretty-printed JSON, `manifest.json`, and a
       `.gitignore` guard (the repo `.gitignore` entry plus a self-ignoring `.onevizion/cache/.gitignore`).
@@ -246,11 +248,21 @@ for the rest.
       against what Copilot + the extension produce.
 
 ### Phase 2: Components (Rules, Reports, DB Packages, Menu Apps)
-- [ ] Export endpoint #5 and port the four XML mappers (rule class → block mapping, Excel report
-      worksheets, widget HTML/params).
-- [ ] Add `ov_components_list` / `ov_component_get` and the rule metadata (IDNUM chain tracing from GUIDE_DATABASE).
-- [ ] Verify the CDATA handling against a live export. The extension's `cdataPropName:'__cdata'` may
-      return objects rather than strings.
+
+Pulled forward into v0.3.0 (2026-10-17). Tenant code such as OneTeam's `MONITORING` package was the
+biggest gap in practice.
+
+- [x] Export endpoint #5 runs as the `components` sync category, and the four XML mappers are ported.
+      Packages are written by name, and rules use onevizion-ide's `<id>/<id>_SQL.sql` +
+      `_metadata.json` layout. Every type gets an `index.json`.
+- [x] CDATA and attribute-carrying text are read correctly. The extension's mappers drop them.
+      Two more fixes over the extension: class-6 rules with no HTTP call are still listed, and both
+      the `WIDGET` and `EXTERNAL_WIDGET` tags are read.
+- [ ] Live check against OneTeam. Which component types can the token's user export? Each one
+      needs export permission; a 403 is recorded as a note.
+- [ ] Lookup tools over the indexes (`ov_components_list`, rule chain tracing via IDNUM metadata).
+- [ ] Revisit when the GraphQL API ships (expected in the next couple of months, per Mike). It
+      could replace the export-XML path.
 
 ### Phase 3: Write paths (guarded)
 - [ ] `ov_sql_test` with a row cap.

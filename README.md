@@ -5,8 +5,8 @@ A Claude Code plugin that gives Claude what the
 It provides a local, searchable copy of a OneVizion instance's DDL, Trackor schema, and REST API
 spec, plus the OneVizion PL/SQL, API, and widget coding guides.
 
-**Status:** v0.2.0, Phase 1 in progress. Connect and sync work; the lookup tools and coding guides
-are next. See [PLAN.md](PLAN.md).
+**Status:** v0.3.0. Connect and sync work, including the instance's own DB packages, rules,
+reports and widgets. The lookup tools and coding guides are next. See [PLAN.md](PLAN.md).
 
 ## Install (once per person)
 
@@ -45,20 +45,25 @@ This command:
 
 1. Writes `.onevizion/instance.json`, which holds the URL only. Commit it.
 2. Adds `.onevizion/cache/` to `.gitignore`.
-3. Gives you a command to run **in your own terminal** that stores the API token (`access:secret`).
-   The token is entered hidden and checked against the instance. It is saved to
-   `~/.config/onevizion/hosts.json` with mode 600, and it never goes through the chat.
-4. Verifies the token and runs the first sync into `.onevizion/cache/<host>/`.
+3. Opens a page in your browser where you paste the API token (`access:secret`). The page checks
+   the token against the instance and saves it to `~/.config/onevizion/hosts.json` (mode 600). The
+   token never goes through the chat.
+4. Runs the first sync into `.onevizion/cache/<host>/`. The sync covers:
+   - platform DDL;
+   - trackor types and fields;
+   - the REST API spec;
+   - the instance's own DB packages, rules, reports and menu-app widgets, under `components/`.
 
 Afterwards you can run:
 
-- `/onevizion:sync [ddl] [scheme] [apidefinition]` to refresh the cache.
+- `/onevizion:sync [ddl] [scheme] [apidefinition] [components]` to refresh the cache.
 - `/onevizion:status` to show the instance, token health, and cache age.
 
 The server looks for a token in this order:
 
 1. The env var `OV_TOKEN_<HOST>`, e.g. `OV_TOKEN_YOURINSTANCE_ONEVIZION_COM`.
-2. `~/.config/onevizion/hosts.json`, which is what the set-token command writes.
+2. `~/.config/onevizion/hosts.json`, written by the browser page. For SSH or headless sessions,
+   there is a terminal fallback command instead. Set `OV_NO_BROWSER=1` to skip opening a browser.
 3. The plugin's `api_token` option (`/plugin` → onevizion → *Configure options*). This is used only
    for its own `default_url` host.
 

@@ -60,9 +60,9 @@ export async function buildStatus(
     report.next_steps.push(`Create ${INSTANCE_FILE} with {"url": "https://<instance>.onevizion.com"}, or set the plugin's default_url option.`);
   } else if (!cfg.token) {
     report.next_steps.push(
-      `No API token for ${cfg.host}. The user must store one themselves, never in the chat` +
-        (opts.setTokenCommand ? `, e.g. by running in their own terminal: ${opts.setTokenCommand} ${cfg.host}` : '') +
-        '. Any source in token.lookup_order works.',
+      `No API token for ${cfg.host}. Call ov_set_token to open a browser page where the user enters it (never in the chat)` +
+        (opts.setTokenCommand ? `; without a browser, the user can run in a terminal: ${opts.setTokenCommand} ${cfg.host}` : '') +
+        '.',
     );
   }
 
@@ -75,7 +75,13 @@ export async function buildStatus(
     } catch (e) {
       const status = e instanceof OvHttpError ? e.status : 0;
       report.auth_check = { ok: false, detail: redact((e as Error).message, cfg.token) };
-      if (status === 401) report.next_steps.push(`The token for ${cfg.host} was rejected; replace it at its source (${cfg.tokenSource}).`);
+      if (status === 401) {
+        report.next_steps.push(
+          cfg.tokenSource === 'hosts.json'
+            ? `The token for ${cfg.host} was rejected; call ov_set_token so the user can enter a new one.`
+            : `The token for ${cfg.host} was rejected; replace it at its source (${cfg.tokenSource}).`,
+        );
+      }
     }
   }
 
