@@ -1,6 +1,6 @@
 {
   "name": "onevizion-mcp-server",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "MCP server for the onevizion Claude Code plugin",
   "type": "module",

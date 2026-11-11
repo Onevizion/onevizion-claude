@@ -45,6 +45,31 @@ export class OvClient {
     }
   }
 
+  /** GET JSON and also return the response headers (e.g. X-Total-Count on trackor reads). */
+  async getJsonWithHeaders(endpoint: string, query?: QueryParams): Promise<{ body: unknown; headers: Headers }> {
+    const res = await this.request(endpoint, query);
+    const text = await res.text();
+    try {
+      return { body: JSON.parse(text), headers: res.headers };
+    } catch {
+      throw new OvHttpError(res.status, `GET ${endpoint} returned non-JSON content`);
+    }
+  }
+
+  /**
+   * POST with parameters in the query string and an empty multipart/form-data body, which is how
+   * endpoints such as POST /api/v3/chats/{id}/messages take their input.
+   */
+  async postQueryForm(endpoint: string, query: QueryParams): Promise<unknown> {
+    const res = await this.request(endpoint, query, { method: 'POST', form: new FormData() });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new OvHttpError(res.status, `POST ${endpoint} returned non-JSON content`);
+    }
+  }
+
   async getBytes(endpoint: string): Promise<Uint8Array> {
     const res = await this.request(endpoint);
     return new Uint8Array(await res.arrayBuffer());
@@ -59,18 +84,19 @@ export class OvClient {
   private async request(
     endpoint: string,
     query?: QueryParams,
-    opts: { method?: 'GET' | 'POST'; body?: string; timeoutMs?: number } = {},
+    opts: { method?: 'GET' | 'POST'; body?: string; form?: FormData; timeoutMs?: number } = {},
   ): Promise<Response> {
     const method = opts.method ?? 'GET';
     const qs = query && query.length ? `?${new URLSearchParams(query).toString()}` : '';
     const headers: Record<string, string> = { accept: 'application/json', Authorization: `Bearer ${this.token}` };
+    // A FormData body sets its own multipart Content-Type (with boundary).
     if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.url}${endpoint}${qs}`, {
         method,
         headers,
-        body: opts.body,
+        body: opts.form ?? opts.body,
         signal: AbortSignal.timeout(opts.timeoutMs ?? this.timeoutMs),
       });
     } catch (e) {

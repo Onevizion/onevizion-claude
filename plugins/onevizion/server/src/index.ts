@@ -3,10 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { CATEGORIES } from './cache.ts';
+import { CATEGORIES, hostCacheDir } from './cache.ts';
 import { redact, resolveConfig } from './config.ts';
 import { OvClient, OvHttpError } from './http.ts';
 import { connectProject } from './project.ts';
+import { CHAT_POST_MAX_CHARS, postChat, prepareChatPost, readChat, readTrackors, spillIfLarge } from './records.ts';
 import { buildStatus } from './status.ts';
 import { syncAll } from './sync.ts';
 import { openBrowser, startTokenPage, type TokenPage } from './token-page.ts';
@@ -58,7 +59,7 @@ server.registerTool(
       protected: z
         .boolean()
         .optional()
-        .describe('Mark the instance as protected (e.g. production); future write tools will refuse it.'),
+        .describe('Mark the instance as protected (e.g. production); future code-changing tools (component import, SQL) will refuse it.'),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -193,6 +194,163 @@ server.registerTool(
     } catch (e) {
       const msg = e instanceof OvHttpError && e.status === 401 ? `The instance rejected the token from ${cfg.tokenSource}.` : (e as Error).message;
       return { ...text(`Sync failed: ${msg}`, cfg.token), isError: true };
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------------------------
+// Live data: records and chats. Generic over any instance; no tenant-specific names here.
+
+type Ready = { cfg: ReturnType<typeof resolveConfig>; client: OvClient; host: string };
+
+function ready(): Ready | { error: ReturnType<typeof text> & { isError: true } } {
+  const cfg = resolveConfig();
+  if (!cfg.url || !cfg.host) return { error: { ...text('No instance configured for this project. Run /onevizion:connect first.'), isError: true } };
+  if (!cfg.token) {
+    return { error: { ...text(`No API token for ${cfg.host}. Call ov_set_token so the user can enter it in the browser.`), isError: true } };
+  }
+  return { cfg, client: new OvClient({ url: cfg.url, token: cfg.token, timeoutMs: 60_000 }), host: cfg.host };
+}
+
+function failure(prefix: string, e: unknown, cfg: Ready['cfg']) {
+  const msg = e instanceof OvHttpError && e.status === 401 ? `The instance rejected the token from ${cfg.tokenSource}.` : (e as Error).message;
+  return { ...text(`${prefix}: ${msg}`, cfg.token), isError: true };
+}
+
+server.registerTool(
+  'ov_trackors_read',
+  {
+    title: 'Read OneVizion trackor records',
+    description:
+      'Read live records of one trackor type from the instance (GET /api/v3/trackor_types/{type}/trackors). ' +
+      'Use the trackor type NAME and field NAMES (not labels); look them up in the synced scheme ' +
+      '(.onevizion/cache/<host>/scheme) when unsure. A filter is required so reads stay bounded: field filters ' +
+      'such as {"TRACKOR_KEY": "1234"} or {"TRACKOR_ID": "100001"}, and/or a saved Trackor Browser filter name. ' +
+      'HTML memo/wiki values are converted to plain text by default. TRACKOR_ID is always returned (do not list ' +
+      'it in fields); list TRACKOR_KEY in fields if you need it. Results run as the token\'s user and respect its security.',
+    inputSchema: {
+      trackor_type: z.string().describe('Trackor type name, e.g. "Project" (not the label).'),
+      fields: z.array(z.string()).min(1).max(100).describe('Field names to return. Parent fields: "ParentType.FIELD".'),
+      filters: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('Field-name -> value filters, e.g. {"TRACKOR_KEY": "1234"} or {"STATUS_FIELD": "Open"}.'),
+      saved_filter: z.string().optional().describe('Name of a Trackor Browser filter the token\'s user can see, e.g. "L:My Items".'),
+      sort: z.array(z.string()).optional().describe('Fields to sort by, each optionally suffixed ":asc" or ":desc". Must be in fields.'),
+      page: z.number().int().min(1).optional().describe('Page number (default 1).'),
+      per_page: z.number().int().min(1).max(500).optional().describe('Records per page (default 25, max 500).'),
+      html: z.enum(['text', 'raw']).optional().describe('"text" (default) converts HTML values to plain text; "raw" keeps HTML.'),
+      max_chars_per_field: z.number().int().min(100).max(500_000).optional().describe('Truncate long values (default 20000).'),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  async (a) => {
+    const r = ready();
+    if ('error' in r) return r.error;
+    try {
+      const result = await readTrackors(r.client, {
+        trackorType: a.trackor_type,
+        fields: a.fields,
+        filters: a.filters,
+        savedFilter: a.saved_filter,
+        sort: a.sort,
+        page: a.page,
+        perPage: a.per_page,
+        html: a.html,
+        maxCharsPerField: a.max_chars_per_field,
+      });
+      const json = JSON.stringify(result, null, 2);
+      const spilled = spillIfLarge(hostCacheDir(r.cfg.projectDir, r.host), `${a.trackor_type}-p${result.page}`, json);
+      if (spilled) {
+        return text(
+          {
+            trackor_type: result.trackor_type,
+            total_count: result.total_count,
+            returned: result.returned,
+            written_to: spilled,
+            notes: [...result.notes, `The result is ${json.length} characters, so it was written to written_to. Read that file, or ask for fewer fields/records.`],
+          },
+          r.cfg.token,
+        );
+      }
+      return text(json, r.cfg.token);
+    } catch (e) {
+      return failure('Read failed', e, r.cfg);
+    }
+  },
+);
+
+server.registerTool(
+  'ov_chat_read',
+  {
+    title: 'Read a trackor\'s chat messages',
+    description:
+      'Read the chat attached to a trackor (or a chat by id), newest first. Pass trackor_id (the numeric TRACKOR_ID, ' +
+      'not TRACKOR_KEY) or chat_id. Use before_cursor from a previous result to page back through older messages.',
+    inputSchema: {
+      trackor_id: z.number().int().positive().optional().describe('Numeric TRACKOR_ID of the trackor whose chat to read.'),
+      chat_id: z.number().int().positive().optional().describe('Chat id, when known or when the trackor has several chats.'),
+      per_page: z.number().int().min(1).max(200).optional().describe('Messages to return (default 20, max 200).'),
+      before_cursor: z.string().optional().describe('Cursor from a previous result, to read older messages.'),
+      filter_text: z.string().optional().describe('Only messages containing this text (ignored with before_cursor).'),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  async (a) => {
+    const r = ready();
+    if ('error' in r) return r.error;
+    try {
+      const result = await readChat(r.client, {
+        trackorId: a.trackor_id,
+        chatId: a.chat_id,
+        perPage: a.per_page,
+        beforeCursor: a.before_cursor,
+        filterText: a.filter_text,
+      });
+      return text(result, r.cfg.token);
+    } catch (e) {
+      return failure('Chat read failed', e, r.cfg);
+    }
+  },
+);
+
+server.registerTool(
+  'ov_chat_post',
+  {
+    title: 'Post a message to a trackor\'s chat (guarded)',
+    description:
+      'Post a message to the chat attached to a trackor, as the API token\'s user. Two steps, always: ' +
+      '(1) call WITHOUT confirm_code: nothing is posted; it returns a preview with the resolved chat_id, warnings ' +
+      'and a confirm_code. (2) Show the user the exact text and target and get their explicit approval, then call ' +
+      'again with the same text, chat_id and the confirm_code. Never skip step 2 or reuse a code for changed text. ' +
+      `Plain text only, up to ${CHAT_POST_MAX_CHARS} characters; the text travels in the URL, so avoid "<" and SQL-like phrasing.`,
+    inputSchema: {
+      trackor_id: z.number().int().positive().optional().describe('Numeric TRACKOR_ID of the trackor (not TRACKOR_KEY).'),
+      chat_id: z.number().int().positive().optional().describe('Chat id; required with confirm_code (use the one from the preview).'),
+      text: z.string().describe('The exact message text.'),
+      confirm_code: z.string().optional().describe('From the preview step, only after the user approved this exact text.'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  async (a) => {
+    const r = ready();
+    if ('error' in r) return r.error;
+    try {
+      if (a.confirm_code === undefined) {
+        const preview = await prepareChatPost(r.client, {
+          host: r.host,
+          trackorId: a.trackor_id,
+          chatId: a.chat_id,
+          text: a.text,
+          protectedHost: r.cfg.protected,
+        });
+        return text(preview, r.cfg.token);
+      }
+      if (a.chat_id === undefined) return { ...text('Pass the chat_id from the preview together with confirm_code.'), isError: true };
+      const result = await postChat(r.client, { host: r.host, chatId: a.chat_id, text: a.text, confirmCode: a.confirm_code });
+      return text(result, r.cfg.token);
+    } catch (e) {
+      return failure('Chat post failed', e, r.cfg);
     }
   },
 );
