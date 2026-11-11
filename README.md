@@ -12,8 +12,8 @@ and coding guides are next. See [PLAN.md](PLAN.md).
 
 ## Install (once per person)
 
-The repo is private, so you need read access to it and to be signed in to GitHub with git
-credentials (`gh auth login` is enough).
+The repo is internal to the Onevizion GitHub org, so you need to be an org member and signed in to
+GitHub with git credentials (`gh auth login` is enough).
 
 ```bash
 claude plugin marketplace add Onevizion/onevizion-claude
