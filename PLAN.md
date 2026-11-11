@@ -171,6 +171,9 @@ Node ≥ 18 on PATH; the SessionStart hook checks for this and gives a clear mes
 | `ov_component_get` `{type, id}` | 2 | Writes the SQL blocks and rule metadata to `cache/…/components/…` and returns the paths |
 | `ov_sql_test` `{sql, rows?}` | 3 | `POST /sql/test`; read-only intent, row cap |
 | `ov_component_submit` `{type, id}` | 3 | Builds import XML from edited files. It runs with **`is_dry_run=true` first**, shows the diff and messages, and needs explicit user confirmation before the real import |
+| `ov_trackors_read` `{trackor_type, fields, filters?, saved_filter?, sort?, page?, per_page?, html?, max_chars_per_field?}` | 3a ✅ | Live record read. A filter is required; HTML values become plain text; results over 60K chars spill to `cache/<host>/reads/` |
+| `ov_chat_read` `{trackor_id? \| chat_id?, per_page?, before_cursor?, filter_text?}` | 3a ✅ | A trackor's chat, newest first, cursor paging |
+| `ov_chat_post` `{trackor_id? \| chat_id?, text, confirm_code?}` | 3a ✅ | Guarded: the call without `confirm_code` only previews and returns a code bound to host + chat + text; the post needs that code after user approval, then reads back |
 
 Tool results over 50K characters spill to disk, so tools return compact summaries and point at files
 for the rest.
@@ -264,6 +267,21 @@ biggest gap in practice.
 - [ ] Revisit when the GraphQL API ships (expected in the next couple of months, per Mike). It
       could replace the export-XML path.
 
+### Phase 3a: Live records and chat (v0.4.0, 2026-11-11)
+
+Generic tools that tenant-specific plugins (first: Onevizion/oneteam-claude) build on.
+No tenant-specific names live in this repo.
+
+- [x] `ov_trackors_read`, `ov_chat_read`, `ov_chat_post` (preview → confirm_code → post → read-back),
+      with 11 unit tests on synthetic fixtures.
+- [x] Live check on OneTeam (2026-11-11): record read, chat read and post *preview* work. TRACKOR_KEY
+      is only returned when listed in `fields`.
+- [x] Real post on OneTeam (2026-11-11): one approved test message to a record's chat. It read back
+      from the chat and showed in the record's chat-log memo field. That field mixes `\r` and `<br/>`
+      line breaks; `htmlToText` now counts each pair once.
+- [x] Decision: `protected` does not block chat posts (they are ordinary user activity, guarded by
+      the confirm step); it still blocks code-changing writes (component import, SQL).
+
 ### Phase 3: Write paths (guarded)
 - [ ] `ov_sql_test` with a row cap.
 - [ ] `ov_component_submit`: dry run → diff + messages → explicit confirm → import → read-back.
@@ -289,4 +307,4 @@ All six were settled on 2026-10-17, and each one went with the recommendation.
 | D3 | Multi-instance credentials | **Layered.** userConfig default URL + sensitive token, then `~/.config/onevizion/hosts.json` (0600), then `OV_TOKEN_<HOST>` env. `instance.json` selects the host. |
 | D4 | Server language | **TypeScript/Node**, porting onevizion-ide's code and bundled to one committed JS file. Requires Node ≥ 18. |
 | D5 | Guide ownership | **onevizion-ide stays the source.** This repo imports the guides at a pinned commit, rewrites them for Claude, and sends fixes upstream as PRs. |
-| D6 | Write-back | **Read-only v1.** `ov_sql_test` and `ov_component_submit` come in phase 3, behind a forced dry run, a diff, explicit confirmation, and a protected-host hook. |
+| D6 | Write-back | **Read-only v1.** `ov_sql_test` and `ov_component_submit` come in phase 3, behind a forced dry run, a diff, explicit confirmation, and a protected-host hook. Amended 2026-11-11: `ov_chat_post` (phase 3a) is the first write, behind a preview + confirm_code. |

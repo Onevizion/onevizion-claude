@@ -25,5 +25,9 @@ and skills. The design and phases are in [PLAN.md](PLAN.md). Keep PLAN.md curren
 
 ## Rules
 - API tokens (`access:secret`) must never appear in tool output, logs, the cache, or committed files.
-- Phase 1 is read-only. Any write endpoint (`components/imports/run`, `sql/test`) needs a dry run
-  and explicit user confirmation.
+- Every write needs a preview/dry run and explicit user confirmation. `ov_chat_post` does this with
+  a confirm_code bound to host + chat + text; `components/imports/run` and `sql/test` will need a
+  dry run too.
+- Keep this repo tenant-agnostic: it may become public. No tenant trackor types, field names or
+  internal processes in code, docs or tests. Tenant-specific skills go in their own repo (e.g.
+  Onevizion/oneteam-claude for OneTeam).
