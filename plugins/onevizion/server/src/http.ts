@@ -103,16 +103,51 @@ export class OvClient {
       throw new OvHttpError(0, redact(`${method} ${endpoint} failed: ${(e as Error).message}`, this.token));
     }
     if (!res.ok) {
+      const reason = await errorReason(res, this.token);
       const hint =
         res.status === 401
           ? ' (token rejected)'
           : res.status === 403
             ? ' (this token lacks permission)'
-            : res.status === 404
+            : res.status === 404 && !reason
               ? ' (endpoint not available on this instance)'
               : '';
-      throw new OvHttpError(res.status, `${method} ${endpoint} -> HTTP ${res.status}${hint}`);
+      throw new OvHttpError(res.status, `${method} ${endpoint} -> HTTP ${res.status}${hint}${reason ? `: ${reason}` : ''}`);
     }
     return res;
   }
+}
+
+const ERROR_REASON_MAX_CHARS = 500;
+
+/**
+ * The instance explains most rejections in the response body (plain text such as
+ * "Chat with id=[1] doesn't exists", or a validation rule's message on a 500). Return that text,
+ * trimmed and redacted, so tools can show it. HTML bodies (firewall and servlet error pages) and
+ * empty bodies yield '' because they carry no useful one-line reason.
+ */
+async function errorReason(res: Response, token: string): Promise<string> {
+  let body: string;
+  try {
+    body = await res.text();
+  } catch {
+    return '';
+  }
+  const type = res.headers.get('content-type') ?? '';
+  let text = body.trim();
+  if (!text || /text\/html/i.test(type) || text.startsWith('<')) return '';
+  if (/json/i.test(type) || text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        const o = parsed as Record<string, unknown>;
+        const pick = [o.message, o.error_message, o.errorMessage, o.error, o.detail].find((v) => typeof v === 'string' && v.trim());
+        if (typeof pick === 'string') text = pick;
+      }
+    } catch {
+      // Not JSON after all: keep the raw text.
+    }
+  }
+  text = redact(text.replace(/\s+/g, ' ').trim(), token);
+  return text.length > ERROR_REASON_MAX_CHARS ? `${text.slice(0, ERROR_REASON_MAX_CHARS)}…` : text;
 }
