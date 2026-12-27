@@ -1,5 +1,6 @@
 // Generic record and chat access for any OneVizion instance:
-//   readTrackors      GET  /api/v3/trackor_types/{type}/trackors
+//   readTrackors      GET  /api/v3/trackor_types/{type}/trackors, or POST …/trackors/search
+//   prepare/updateTrackors  PUT /api/v3/trackors/{id}    (guarded: preview -> confirm_code -> put)
 //   readChat          GET  /api/v3/chats?trackor_id=…  +  GET /api/v3/chats/{id}/messages
 //   prepare/postChat  POST /api/v3/chats/{id}/messages   (guarded: preview -> confirm_code -> post)
 //
@@ -69,6 +70,8 @@ export interface ReadTrackorsInput {
   filters?: Record<string, string>;
   /** Name of a saved Trackor Browser filter the token's user can see, e.g. "L:My Open Items". */
   savedFilter?: string;
+  /** Search conditions, e.g. `greater(START, "2026-01-05T07:00:00") and is_null(OWNER)`. Not combinable with the filters. */
+  search?: string;
   sort?: string[];
   page?: number;
   perPage?: number;
@@ -99,8 +102,12 @@ export async function readTrackors(client: OvClient, input: ReadTrackorsInput): 
   }
   const filters = input.filters ?? {};
   for (const k of Object.keys(filters)) assertName('filter field', k);
-  if (!Object.keys(filters).length && !input.savedFilter) {
-    throw new Error('Give at least one filter (e.g. {"TRACKOR_KEY": "123"}) or a saved_filter, so the read is bounded.');
+  const search = input.search?.trim();
+  if (search && (Object.keys(filters).length || input.savedFilter)) {
+    throw new Error('Use either search or filters/saved_filter, not both: the search endpoint ignores filters. Put every condition in search.');
+  }
+  if (!search && !Object.keys(filters).length && !input.savedFilter) {
+    throw new Error('Give at least one filter (e.g. {"TRACKOR_KEY": "123"}), a saved_filter or a search condition, so the read is bounded.');
   }
   for (const s of input.sort ?? []) {
     const [name, dir, extra] = s.split(':');
@@ -116,10 +123,10 @@ export async function readTrackors(client: OvClient, input: ReadTrackorsInput): 
   if (input.sort?.length) query.push(['sort', input.sort.join(',')]);
   query.push(['page', String(page)], ['per_page', String(perPage)]);
 
-  const { body, headers } = await client.getJsonWithHeaders(
-    `/api/v3/trackor_types/${encodeURIComponent(input.trackorType)}/trackors`,
-    query,
-  );
+  const endpoint = `/api/v3/trackor_types/${encodeURIComponent(input.trackorType)}/trackors`;
+  const { body, headers } = search
+    ? await client.postTextWithHeaders(`${endpoint}/search`, search, query)
+    : await client.getJsonWithHeaders(endpoint, query);
   if (!Array.isArray(body)) throw new Error('Unexpected response: expected a JSON array of trackors.');
 
   const notes = new Set<string>();
@@ -133,6 +140,7 @@ export async function readTrackors(client: OvClient, input: ReadTrackorsInput): 
   const totalHeader = headers.get('x-total-count');
   const total = totalHeader !== null && totalHeader !== '' && Number.isFinite(Number(totalHeader)) ? Number(totalHeader) : null;
   if (total !== null && total > page * perPage) notes.add(`More records exist: ${total} in total. Ask for page ${page + 1}.`);
+  else if (total === null && records.length === perPage) notes.add(`The page is full, so more records may exist. Ask for page ${page + 1}.`);
   return {
     trackor_type: input.trackorType,
     total_count: total,
@@ -158,6 +166,215 @@ export function spillIfLarge(hostDir: string, label: string, json: string): stri
   const path = join(dir, `${label.replace(/[^A-Za-z0-9_-]/g, '_')}-${stamp}.json`);
   writeFileSync(path, json);
   return path;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guarded field update: the same field values on one or more records of one type. Rules on the
+// instance can fire on each write and can swallow their own errors, so HTTP 200 proves little.
+// Every record is read back, and the run stops at the first one that did not end up as expected.
+
+export type FieldValue = string | number | boolean | null;
+
+export const UPDATE_MAX_RECORDS = 200;
+/** In expectAfter: any non-empty value will do (for values the instance generates). */
+export const ANY_VALUE = '*';
+
+export interface UpdateTrackorsInput {
+  host: string;
+  trackorType: string;
+  trackorIds: number[];
+  fields: Record<string, FieldValue>;
+  /** Other fields the instance should set by itself, with the value expected after the write. */
+  expectAfter?: Record<string, string>;
+}
+
+type Row = { trackor_id: number; trackor_key: string | null; values: Record<string, unknown> };
+
+function checkUpdateInput(input: UpdateTrackorsInput): { ids: number[]; readFields: string[] } {
+  assertName('trackor type', input.trackorType);
+  const names = Object.keys(input.fields);
+  if (!names.length) throw new Error('Give at least one field to set.');
+  for (const n of names) {
+    assertName('field', n);
+    if (n.includes('.')) throw new Error(`Cannot set parent field ${n}; update the parent record instead.`);
+    if (n.toUpperCase() === 'TRACKOR_ID') throw new Error('TRACKOR_ID cannot be changed.');
+  }
+  const expected = Object.keys(input.expectAfter ?? {});
+  for (const n of expected) {
+    assertName('expect_after field', n);
+    if (n in input.fields) throw new Error(`${n} is in both fields and expect_after; fields are always checked after the write.`);
+  }
+  const ids = [...new Set(input.trackorIds)].sort((a, b) => a - b);
+  if (!ids.length) throw new Error('Give at least one trackor_id.');
+  if (ids.length > UPDATE_MAX_RECORDS) throw new Error(`${ids.length} records; the limit is ${UPDATE_MAX_RECORDS} per call.`);
+  return { ids, readFields: [...names, ...expected] };
+}
+
+/** Reads through the type endpoint, so an id that belongs to another trackor type is not found. */
+async function readRow(client: OvClient, type: string, id: number, fields: string[]): Promise<Row> {
+  const wanted = [...new Set(['TRACKOR_KEY', ...fields])];
+  const body = await client.getJson(`/api/v3/trackor_types/${encodeURIComponent(type)}/trackors`, [
+    ['fields', wanted.join(',')],
+    ['TRACKOR_ID', String(id)],
+  ]);
+  const rec = Array.isArray(body) && body.length === 1 ? (body[0] as Record<string, unknown>) : null;
+  if (!rec || Number(rec.TRACKOR_ID) !== id) throw new Error(`No ${type} record with TRACKOR_ID ${id} (or the token's user can't see it).`);
+  const values: Record<string, unknown> = {};
+  for (const f of fields) values[f] = rec[f] ?? null;
+  return { trackor_id: id, trackor_key: typeof rec.TRACKOR_KEY === 'string' ? rec.TRACKOR_KEY : null, values };
+}
+
+async function readRows(client: OvClient, type: string, ids: number[], fields: string[]): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (let i = 0; i < ids.length; i += 8) {
+    rows.push(...(await Promise.all(ids.slice(i, i + 8).map((id) => readRow(client, type, id, fields)))));
+  }
+  return rows;
+}
+
+/**
+ * Compares a value read back with the one written. Numbers and checkboxes come back as strings, and
+ * selectors as display text such as "jdoe (Jane Doe)" for the key "jdoe".
+ */
+export function valueMatches(actual: unknown, wanted: FieldValue): boolean {
+  const empty = actual === null || actual === undefined || actual === '';
+  if (wanted === null || wanted === '') return empty;
+  if (empty) return false;
+  const a = String(actual).replace(/\r\n?/g, '\n').trim();
+  const w = (typeof wanted === 'boolean' ? (wanted ? '1' : '0') : String(wanted)).replace(/\r\n?/g, '\n').trim();
+  return a === w || (a.startsWith(`${w} (`) && a.endsWith(')')) || (looksLikeHtml(a) && htmlToText(a) === w);
+}
+
+/** Bound to the current values too, so a record that changed after the preview is not overwritten. */
+function updateCode(input: UpdateTrackorsInput, rows: Row[]): string {
+  const sorted = (o: Record<string, unknown>) => Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1));
+  const payload = [input.host, input.trackorType, sorted(input.fields), sorted(input.expectAfter ?? {}), rows.map((r) => [r.trackor_id, sorted(r.values)])];
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 10);
+}
+
+export interface UpdatePreview {
+  status: 'preview';
+  host: string;
+  trackor_type: string;
+  records: number;
+  set: Record<string, FieldValue>;
+  expect_after?: Record<string, string>;
+  /** Records grouped by their current values, so overwrites stand out. */
+  current: Array<{ values: Record<string, unknown>; count: number; records: string[] }>;
+  warnings: string[];
+  confirm_code: string;
+  next: string;
+}
+
+const label = (r: Row) => (r.trackor_key ? `${r.trackor_key} (${r.trackor_id})` : String(r.trackor_id));
+
+export async function prepareUpdate(client: OvClient, input: UpdateTrackorsInput & { protectedHost: boolean }): Promise<UpdatePreview> {
+  const { ids, readFields } = checkUpdateInput(input);
+  const rows = await readRows(client, input.trackorType, ids, readFields);
+  const groups = new Map<string, { values: Record<string, unknown>; count: number; records: string[] }>();
+  for (const r of rows) {
+    const k = JSON.stringify(r.values);
+    const g = groups.get(k) ?? { values: r.values, count: 0, records: [] };
+    g.count += 1;
+    g.records.push(label(r));
+    groups.set(k, g);
+  }
+  const warnings: string[] = [];
+  for (const [f, v] of Object.entries(input.fields)) {
+    const n = rows.filter((r) => !valueMatches(r.values[f], null) && !valueMatches(r.values[f], v)).length;
+    if (n) warnings.push(`${f}: replaces a different existing value on ${n} of ${rows.length} records.`);
+  }
+  warnings.push('Rules and automations on the instance may fire for each record (notifications, locks, new records).');
+  if (input.protectedHost) warnings.push(`${input.host} is marked protected; this changes its data for real once confirmed.`);
+  return {
+    status: 'preview',
+    host: input.host,
+    trackor_type: input.trackorType,
+    records: rows.length,
+    set: input.fields,
+    ...(input.expectAfter ? { expect_after: input.expectAfter } : {}),
+    current: [...groups.values()],
+    warnings,
+    confirm_code: updateCode(input, rows),
+    next:
+      'Nothing was changed. Show the user the records, the current values and the new values. Only after they approve, ' +
+      'call again with the same arguments plus this confirm_code.',
+  };
+}
+
+export interface UpdateResult {
+  status: 'updated' | 'stopped';
+  host: string;
+  trackor_type: string;
+  updated: string[];
+  /** Values read back, grouped like the preview. */
+  after: Array<{ values: Record<string, unknown>; count: number }>;
+  failed?: { record: string; reason: string; values?: Record<string, unknown> };
+  not_attempted: string[];
+  detail: string;
+}
+
+export async function updateTrackors(client: OvClient, input: UpdateTrackorsInput & { confirmCode: string }): Promise<UpdateResult> {
+  const { ids, readFields } = checkUpdateInput(input);
+  const rows = await readRows(client, input.trackorType, ids, readFields);
+  if (updateCode(input, rows) !== input.confirmCode) {
+    throw new Error('confirm_code does not match: the arguments differ from the preview, or a record changed since then. Nothing was changed. Run the preview again and get approval for it.');
+  }
+  const expectAfter = input.expectAfter ?? {};
+  const mismatches = (values: Record<string, unknown>): string[] => [
+    ...Object.keys(input.fields).filter((f) => !valueMatches(values[f], input.fields[f])),
+    ...Object.keys(expectAfter).filter((f) =>
+      expectAfter[f] === ANY_VALUE ? valueMatches(values[f], null) : !valueMatches(values[f], expectAfter[f]),
+    ),
+  ];
+  const updated: string[] = [];
+  const after = new Map<string, { values: Record<string, unknown>; count: number }>();
+  let failed: UpdateResult['failed'];
+  let i = 0;
+  // One at a time: rules can depend on the previous write, and a failure must stop the rest.
+  for (; i < rows.length && !failed; i += 1) {
+    const row = rows[i];
+    let writeError: string | null = null;
+    try {
+      await client.putJson(`/api/v3/trackors/${row.trackor_id}`, input.fields);
+    } catch (e) {
+      writeError = (e as Error).message;
+    }
+    let values: Record<string, unknown> | undefined;
+    let readError: string | null = null;
+    try {
+      values = (await readRow(client, input.trackorType, row.trackor_id, readFields)).values;
+    } catch (e) {
+      readError = (e as Error).message;
+    }
+    const off = values ? mismatches(values) : [];
+    if (writeError || readError || off.length) {
+      const reason = [
+        writeError && `Write failed: ${writeError}`,
+        readError && `Read-back failed, so its state is unknown: ${readError}`,
+        off.length ? `Not as expected after the write: ${off.join(', ')}` : null,
+      ].filter(Boolean);
+      failed = { record: label(row), reason: reason.join(' | '), ...(values ? { values } : {}) };
+    } else {
+      updated.push(label(row));
+      const k = JSON.stringify(values);
+      const g = after.get(k) ?? { values: values!, count: 0 };
+      g.count += 1;
+      after.set(k, g);
+    }
+  }
+  return {
+    status: failed ? 'stopped' : 'updated',
+    host: input.host,
+    trackor_type: input.trackorType,
+    updated,
+    after: [...after.values()],
+    ...(failed ? { failed } : {}),
+    not_attempted: rows.slice(i).map(label),
+    detail: failed
+      ? 'Stopped at the first record that did not end up as expected. Records in updated stay changed. Tell the user before doing anything else.'
+      : `Updated and read back ${updated.length} record(s).`,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------

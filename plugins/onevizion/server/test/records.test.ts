@@ -11,9 +11,12 @@ import {
   htmlToText,
   postChat,
   prepareChatPost,
+  prepareUpdate,
   readChat,
   readTrackors,
   spillIfLarge,
+  updateTrackors,
+  valueMatches,
 } from '../src/records.ts';
 
 const TOKEN = 'pubKey123:secretKey456';
@@ -169,4 +172,105 @@ test('chat post sends text in the query with a multipart body and reads it back'
   assert.equal(post.url.searchParams.get('text'), 'hello there');
   assert.ok(post.body instanceof FormData);
   assert.deepEqual({ id: out.chat_message_id, verified: out.verified }, { id: 501, verified: true });
+});
+
+test('readTrackors sends search conditions as a plain-text POST and refuses to mix them with filters', async () => {
+  const seen: Seen[] = [];
+  const client = fakeClient({ 'POST /api/v3/trackor_types/Widget/trackors/search': () => json([{ TRACKOR_ID: 1 }, { TRACKOR_ID: 2 }]) }, seen);
+  const search = 'greater(W_START, "2026-01-05T07:00:00") and is_null(W_OWNER)';
+  const out = await readTrackors(client, { trackorType: 'Widget', fields: ['TRACKOR_KEY'], search, perPage: 2 });
+  assert.equal(seen[0].body, search);
+  assert.equal(seen[0].url.searchParams.get('fields'), 'TRACKOR_KEY');
+  assert.equal(out.returned, 2);
+  assert.match(out.notes[0], /page is full/);
+  await assert.rejects(readTrackors(client, { trackorType: 'Widget', fields: ['A'], search, filters: { B: '1' } }), /not both/);
+  await assert.rejects(readTrackors(client, { trackorType: 'Widget', fields: ['A'], search: '  ' }), /at least one filter/);
+});
+
+test('valueMatches accepts the ways the instance formats values', () => {
+  assert.ok(valueMatches('jdoe (Jane Doe)', 'jdoe'));
+  assert.ok(!valueMatches('jdoe2 (Jane Doe)', 'jdoe'));
+  assert.ok(valueMatches('1', true) && valueMatches('5', 5) && valueMatches(null, null) && valueMatches('a\r\nb', 'a\nb'));
+  assert.ok(!valueMatches('*x', '*') && !valueMatches('', 'x') && !valueMatches('x', null));
+});
+
+/**
+ * A small instance: setting W_GROUP makes a "rule" set W_STATE to Grouped, except on the ids in
+ * brokenRule, where the rule fails silently and the PUT still answers 200.
+ */
+function widgets(ids: number[], brokenRule: number[] = []) {
+  const db = new Map(ids.map((id) => [id, { TRACKOR_ID: id, TRACKOR_KEY: `W-${id}`, W_GROUP: null, W_STATE: null, W_KIND: null } as Record<string, unknown>]));
+  const puts: number[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === 'PUT') {
+      const id = Number(url.pathname.split('/').pop());
+      puts.push(id);
+      Object.assign(db.get(id)!, JSON.parse(String(init.body)));
+      if (!brokenRule.includes(id)) db.get(id)!.W_STATE = 'Grouped';
+      return new Response('', { status: 200 });
+    }
+    assert.equal(url.pathname, '/api/v3/trackor_types/Widget/trackors');
+    const rec = db.get(Number(url.searchParams.get('TRACKOR_ID')));
+    return json(rec ? [rec] : []);
+  }) as typeof fetch;
+  return { db, puts, client: new OvClient({ url: `https://${HOST}`, token: TOKEN, fetchImpl }) };
+}
+const change = (ids: number[]) => ({
+  host: HOST,
+  trackorType: 'Widget',
+  trackorIds: ids,
+  fields: { W_GROUP: 'G-1', W_KIND: 'Blue' },
+  expectAfter: { W_STATE: 'Grouped' },
+});
+
+test('update preview writes nothing, groups current values and flags overwrites', async () => {
+  const w = widgets([1, 2, 3]);
+  w.db.get(3)!.W_KIND = 'Red';
+  const p = await prepareUpdate(w.client, { ...change([3, 1, 2, 2]), protectedHost: true });
+  assert.equal(p.records, 3);
+  assert.deepEqual(p.current.map((g) => g.records), [['W-1 (1)', 'W-2 (2)'], ['W-3 (3)']]);
+  assert.match(p.warnings[0], /W_KIND: replaces a different existing value on 1 of 3/);
+  assert.match(p.warnings.at(-1)!, /protected/);
+  assert.deepEqual(w.puts, []);
+});
+
+test('update writes every record and checks what the rules set', async () => {
+  const w = widgets([1, 2]);
+  const { confirm_code } = await prepareUpdate(w.client, { ...change([1, 2]), protectedHost: false });
+  const out = await updateTrackors(w.client, { ...change([2, 1]), confirmCode: confirm_code });
+  assert.equal(out.status, 'updated');
+  assert.deepEqual(out.updated, ['W-1 (1)', 'W-2 (2)']);
+  assert.deepEqual(out.after, [{ values: { W_GROUP: 'G-1', W_KIND: 'Blue', W_STATE: 'Grouped' }, count: 2 }]);
+});
+
+test('update stops when a rule silently fails, and says what was not attempted', async () => {
+  const w = widgets([1, 2, 3], [2]);
+  const { confirm_code } = await prepareUpdate(w.client, { ...change([1, 2, 3]), protectedHost: false });
+  const out = await updateTrackors(w.client, { ...change([1, 2, 3]), confirmCode: confirm_code });
+  assert.equal(out.status, 'stopped');
+  assert.equal(out.failed?.record, 'W-2 (2)');
+  assert.match(out.failed!.reason, /W_STATE/);
+  assert.deepEqual(out.not_attempted, ['W-3 (3)']);
+  assert.deepEqual(w.puts, [1, 2]);
+});
+
+test('update refuses changed arguments, records changed since the preview, and missing records', async () => {
+  const w = widgets([1, 2]);
+  const { confirm_code } = await prepareUpdate(w.client, { ...change([1]), protectedHost: false });
+  await assert.rejects(updateTrackors(w.client, { ...change([1, 2]), confirmCode: confirm_code }), /does not match/);
+  await assert.rejects(updateTrackors(w.client, { ...change([1]), fields: { W_GROUP: 'G-2' }, confirmCode: confirm_code }), /does not match/);
+  w.db.get(1)!.W_GROUP = 'G-9';
+  await assert.rejects(updateTrackors(w.client, { ...change([1]), confirmCode: confirm_code }), /record changed since then/);
+  await assert.rejects(prepareUpdate(w.client, { ...change([7]), protectedHost: false }), /No Widget record with TRACKOR_ID 7/);
+  await assert.rejects(prepareUpdate(w.client, { ...change([1]), fields: { 'Parent.X': '1' }, protectedHost: false }), /parent field/);
+  assert.deepEqual(w.puts, []);
+});
+
+test('update accepts "*" for a value the instance generates', async () => {
+  const w = widgets([1], [1]);
+  const c = { ...change([1]), expectAfter: { W_STATE: '*' } };
+  const { confirm_code } = await prepareUpdate(w.client, { ...c, protectedHost: false });
+  const out = await updateTrackors(w.client, { ...c, confirmCode: confirm_code });
+  assert.equal(out.status, 'stopped');
 });

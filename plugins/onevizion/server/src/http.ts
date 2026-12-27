@@ -81,16 +81,33 @@ export class OvClient {
     return res.text();
   }
 
+  /** POST a plain-text body (e.g. search conditions); returns the JSON answer and the headers. */
+  async postTextWithHeaders(endpoint: string, body: string, query?: QueryParams): Promise<{ body: unknown; headers: Headers }> {
+    const res = await this.request(endpoint, query, { method: 'POST', body, contentType: 'text/plain' });
+    const text = await res.text();
+    try {
+      return { body: JSON.parse(text), headers: res.headers };
+    } catch {
+      throw new OvHttpError(res.status, `POST ${endpoint} returned non-JSON content`);
+    }
+  }
+
+  /** PUT a JSON body. The answer's body is not used: callers read the record back instead. */
+  async putJson(endpoint: string, body: unknown): Promise<void> {
+    const res = await this.request(endpoint, undefined, { method: 'PUT', body: JSON.stringify(body) });
+    await res.text();
+  }
+
   private async request(
     endpoint: string,
     query?: QueryParams,
-    opts: { method?: 'GET' | 'POST'; body?: string; form?: FormData; timeoutMs?: number } = {},
+    opts: { method?: 'GET' | 'POST' | 'PUT'; body?: string; contentType?: string; form?: FormData; timeoutMs?: number } = {},
   ): Promise<Response> {
     const method = opts.method ?? 'GET';
     const qs = query && query.length ? `?${new URLSearchParams(query).toString()}` : '';
     const headers: Record<string, string> = { accept: 'application/json', Authorization: `Bearer ${this.token}` };
     // A FormData body sets its own multipart Content-Type (with boundary).
-    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (opts.body !== undefined) headers['Content-Type'] = opts.contentType ?? 'application/json';
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.url}${endpoint}${qs}`, {

@@ -7,7 +7,17 @@ import { CATEGORIES, hostCacheDir } from './cache.ts';
 import { redact, resolveConfig } from './config.ts';
 import { OvClient, OvHttpError } from './http.ts';
 import { connectProject } from './project.ts';
-import { CHAT_POST_MAX_CHARS, postChat, prepareChatPost, readChat, readTrackors, spillIfLarge } from './records.ts';
+import {
+  CHAT_POST_MAX_CHARS,
+  UPDATE_MAX_RECORDS,
+  postChat,
+  prepareChatPost,
+  prepareUpdate,
+  readChat,
+  readTrackors,
+  spillIfLarge,
+  updateTrackors,
+} from './records.ts';
 import { buildStatus } from './status.ts';
 import { syncAll } from './sync.ts';
 import { openBrowser, startTokenPage, type TokenPage } from './token-page.ts';
@@ -225,7 +235,8 @@ server.registerTool(
       'Read live records of one trackor type from the instance (GET /api/v3/trackor_types/{type}/trackors). ' +
       'Use the trackor type NAME and field NAMES (not labels); look them up in the synced scheme ' +
       '(.onevizion/cache/<host>/scheme) when unsure. A filter is required so reads stay bounded: field filters ' +
-      'such as {"TRACKOR_KEY": "1234"} or {"TRACKOR_ID": "100001"}, and/or a saved Trackor Browser filter name. ' +
+      'such as {"TRACKOR_KEY": "1234"} or {"TRACKOR_ID": "100001"}, and/or a saved Trackor Browser filter name; ' +
+      'or search conditions, for date ranges, OR and empty/not-empty tests. ' +
       'HTML memo/wiki values are converted to plain text by default. TRACKOR_ID is always returned (do not list ' +
       'it in fields); list TRACKOR_KEY in fields if you need it. Results run as the token\'s user and respect its security.',
     inputSchema: {
@@ -236,6 +247,14 @@ server.registerTool(
         .optional()
         .describe('Field-name -> value filters, e.g. {"TRACKOR_KEY": "1234"} or {"STATUS_FIELD": "Open"}.'),
       saved_filter: z.string().optional().describe('Name of a Trackor Browser filter the token\'s user can see, e.g. "L:My Items".'),
+      search: z
+        .string()
+        .optional()
+        .describe(
+          'Conditions instead of filters/saved_filter: equal, not_equal, greater, less, greater_or_equal, less_or_equal, ' +
+            'within, is_null, is_not_null, joined with and/or and parentheses. Dates are ISO in double quotes, e.g. ' +
+            'greater_or_equal(START_DATE, "2026-01-05T07:00:00") and is_null(OWNER).',
+        ),
       sort: z.array(z.string()).optional().describe('Fields to sort by, each optionally suffixed ":asc" or ":desc". Must be in fields.'),
       page: z.number().int().min(1).optional().describe('Page number (default 1).'),
       per_page: z.number().int().min(1).max(500).optional().describe('Records per page (default 25, max 500).'),
@@ -253,6 +272,7 @@ server.registerTool(
         fields: a.fields,
         filters: a.filters,
         savedFilter: a.saved_filter,
+        search: a.search,
         sort: a.sort,
         page: a.page,
         perPage: a.per_page,
@@ -276,6 +296,50 @@ server.registerTool(
       return text(json, r.cfg.token);
     } catch (e) {
       return failure('Read failed', e, r.cfg);
+    }
+  },
+);
+
+server.registerTool(
+  'ov_trackors_update',
+  {
+    title: 'Update fields on trackor records (guarded)',
+    description:
+      'Set the same field values on one or more records of one trackor type, as the API token\'s user ' +
+      '(PUT /api/v3/trackors/{id}). Two steps, always: (1) call WITHOUT confirm_code: nothing changes; it returns the ' +
+      'records\' current values, warnings and a confirm_code. (2) Show the user the records and the old and new values, get ' +
+      'their explicit approval, then call again with the same arguments and the confirm_code. The code stops working if a ' +
+      'record changed after the preview. Records are written one at a time and read back; the run stops at the first one ' +
+      'that does not end up as expected. Rules on the instance can fire on each write, so check what they do first, and ' +
+      'list the fields they should fill in expect_after. For many records, update one first, then the rest.',
+    inputSchema: {
+      trackor_type: z.string().describe('Trackor type name, e.g. "Project" (not the label).'),
+      trackor_ids: z
+        .array(z.number().int().positive())
+        .min(1)
+        .max(UPDATE_MAX_RECORDS)
+        .describe('Numeric TRACKOR_IDs of the records (not TRACKOR_KEYs).'),
+      fields: z
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+        .describe('Field-name -> new value, the same for every record. null clears a field. Drop-downs take the value text; selectors the record key.'),
+      expect_after: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('Fields a rule should set as a result, with the expected value, or "*" for any non-empty value. Checked, never written.'),
+      confirm_code: z.string().optional().describe('From the preview step, only after the user approved this exact change.'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async (a) => {
+    const r = ready();
+    if ('error' in r) return r.error;
+    const input = { host: r.host, trackorType: a.trackor_type, trackorIds: a.trackor_ids, fields: a.fields, expectAfter: a.expect_after };
+    try {
+      if (a.confirm_code === undefined) return text(await prepareUpdate(r.client, { ...input, protectedHost: r.cfg.protected }), r.cfg.token);
+      const result = await updateTrackors(r.client, { ...input, confirmCode: a.confirm_code });
+      return result.status === 'stopped' ? { ...text(result, r.cfg.token), isError: true } : text(result, r.cfg.token);
+    } catch (e) {
+      return failure('Update failed', e, r.cfg);
     }
   },
 );
