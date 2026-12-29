@@ -1,12 +1,13 @@
 // Generic record and chat access for any OneVizion instance:
 //   readTrackors      GET  /api/v3/trackor_types/{type}/trackors, or POST …/trackors/search
 //   prepare/updateTrackors  PUT /api/v3/trackors/{id}    (guarded: preview -> confirm_code -> put)
+//   prepare/createTrackor   POST /api/v3/trackor_types/{type}/trackors (guarded: preview -> one-time confirm_code -> post)
 //   readChat          GET  /api/v3/chats?trackor_id=…  +  GET /api/v3/chats/{id}/messages
 //   prepare/postChat  POST /api/v3/chats/{id}/messages   (guarded: preview -> confirm_code -> post)
 //
 // Nothing here knows about any particular tenant's trackor types or fields.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OvClient, OvHttpError, type QueryParams } from './http.ts';
@@ -190,24 +191,40 @@ export interface UpdateTrackorsInput {
 
 type Row = { trackor_id: number; trackor_key: string | null; values: Record<string, unknown> };
 
-function checkUpdateInput(input: UpdateTrackorsInput): { ids: number[]; readFields: string[] } {
-  assertName('trackor type', input.trackorType);
-  const names = Object.keys(input.fields);
+/** Validates the names and returns every field to read back: the ones written plus expect_after. */
+function checkFieldNames(fields: Record<string, FieldValue>, expectAfter: Record<string, string> = {}): string[] {
+  const names = Object.keys(fields);
   if (!names.length) throw new Error('Give at least one field to set.');
   for (const n of names) {
     assertName('field', n);
     if (n.includes('.')) throw new Error(`Cannot set parent field ${n}; update the parent record instead.`);
-    if (n.toUpperCase() === 'TRACKOR_ID') throw new Error('TRACKOR_ID cannot be changed.');
+    if (n.toUpperCase() === 'TRACKOR_ID') throw new Error('TRACKOR_ID cannot be set or changed.');
   }
-  const expected = Object.keys(input.expectAfter ?? {});
+  const expected = Object.keys(expectAfter);
   for (const n of expected) {
     assertName('expect_after field', n);
-    if (n in input.fields) throw new Error(`${n} is in both fields and expect_after; fields are always checked after the write.`);
+    if (n in fields) throw new Error(`${n} is in both fields and expect_after; fields are always checked after the write.`);
   }
+  return [...names, ...expected];
+}
+
+/** Fields that did not end up with the written value, or with the one a rule was expected to set. */
+function mismatchedFields(values: Record<string, unknown>, fields: Record<string, FieldValue>, expectAfter: Record<string, string> = {}): string[] {
+  return [
+    ...Object.keys(fields).filter((f) => !valueMatches(values[f], fields[f])),
+    ...Object.keys(expectAfter).filter((f) =>
+      expectAfter[f] === ANY_VALUE ? valueMatches(values[f], null) : !valueMatches(values[f], expectAfter[f]),
+    ),
+  ];
+}
+
+function checkUpdateInput(input: UpdateTrackorsInput): { ids: number[]; readFields: string[] } {
+  assertName('trackor type', input.trackorType);
+  const readFields = checkFieldNames(input.fields, input.expectAfter);
   const ids = [...new Set(input.trackorIds)].sort((a, b) => a - b);
   if (!ids.length) throw new Error('Give at least one trackor_id.');
   if (ids.length > UPDATE_MAX_RECORDS) throw new Error(`${ids.length} records; the limit is ${UPDATE_MAX_RECORDS} per call.`);
-  return { ids, readFields: [...names, ...expected] };
+  return { ids, readFields };
 }
 
 /** Reads through the type endpoint, so an id that belongs to another trackor type is not found. */
@@ -320,13 +337,6 @@ export async function updateTrackors(client: OvClient, input: UpdateTrackorsInpu
   if (updateCode(input, rows) !== input.confirmCode) {
     throw new Error('confirm_code does not match: the arguments differ from the preview, or a record changed since then. Nothing was changed. Run the preview again and get approval for it.');
   }
-  const expectAfter = input.expectAfter ?? {};
-  const mismatches = (values: Record<string, unknown>): string[] => [
-    ...Object.keys(input.fields).filter((f) => !valueMatches(values[f], input.fields[f])),
-    ...Object.keys(expectAfter).filter((f) =>
-      expectAfter[f] === ANY_VALUE ? valueMatches(values[f], null) : !valueMatches(values[f], expectAfter[f]),
-    ),
-  ];
   const updated: string[] = [];
   const after = new Map<string, { values: Record<string, unknown>; count: number }>();
   let failed: UpdateResult['failed'];
@@ -347,7 +357,7 @@ export async function updateTrackors(client: OvClient, input: UpdateTrackorsInpu
     } catch (e) {
       readError = (e as Error).message;
     }
-    const off = values ? mismatches(values) : [];
+    const off = values ? mismatchedFields(values, input.fields, input.expectAfter) : [];
     if (writeError || readError || off.length) {
       const reason = [
         writeError && `Write failed: ${writeError}`,
@@ -375,6 +385,275 @@ export async function updateTrackors(client: OvClient, input: UpdateTrackorsInpu
       ? 'Stopped at the first record that did not end up as expected. Records in updated stay changed. Tell the user before doing anything else.'
       : `Updated and read back ${updated.length} record(s).`,
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Create
+
+export interface ParentRef {
+  trackorType: string;
+  /** Exact TRACKOR_KEY of the parent record. */
+  key: string;
+}
+
+export interface CreateTrackorInput {
+  host: string;
+  trackorType: string;
+  fields: Record<string, FieldValue>;
+  parents?: ParentRef[];
+  expectAfter?: Record<string, string>;
+  /** Search conditions that would find a record like this one, on the same trackor type. */
+  duplicateSearch?: string;
+}
+
+interface ResolvedParent {
+  trackor_type: string;
+  trackor_id: number;
+  trackor_key: string;
+  /** What the create call sends as the TRACKOR_KEY filter. */
+  filterValue: string;
+}
+
+interface FoundRecord {
+  trackor_id: number;
+  trackor_key: string | null;
+}
+
+const DUPLICATE_SEARCH_LIMIT = 50;
+const CREATE_ECHO_MAX_CHARS = 1000;
+
+const typeEndpoint = (type: string) => `/api/v3/trackor_types/${encodeURIComponent(type)}/trackors`;
+
+function checkCreateInput(input: CreateTrackorInput): string[] {
+  assertName('trackor type', input.trackorType);
+  const seen = new Set<string>();
+  for (const p of input.parents ?? []) {
+    assertName('parent trackor type', p.trackorType);
+    if (p.trackorType.includes('.')) throw new Error(`Invalid parent trackor type: ${p.trackorType}`);
+    if (!p.key.trim() || /["*]/.test(p.key)) throw new Error(`Give the exact TRACKOR_KEY of the ${p.trackorType} parent, without quotes or wildcards.`);
+    if (seen.has(p.trackorType)) throw new Error(`Give only one ${p.trackorType} parent.`);
+    seen.add(p.trackorType);
+  }
+  return checkFieldNames(input.fields, input.expectAfter);
+}
+
+async function keysMatching(client: OvClient, type: string, filterValue: string): Promise<FoundRecord[]> {
+  const body = await client.getJson(typeEndpoint(type), [
+    ['fields', 'TRACKOR_KEY'],
+    ['TRACKOR_KEY', filterValue],
+    ['page', '1'],
+    ['per_page', '2'],
+  ]);
+  if (!Array.isArray(body)) throw new Error('Unexpected response: expected a JSON array of trackors.');
+  return body.map(toFound);
+}
+
+const toFound = (r: unknown): FoundRecord => {
+  const rec = r as Record<string, unknown>;
+  return { trackor_id: Number(rec.TRACKOR_ID), trackor_key: typeof rec.TRACKOR_KEY === 'string' ? rec.TRACKOR_KEY : null };
+};
+
+/**
+ * A plain filter value also matches keys that merely contain it, so "Acme" can find "Acme West" and
+ * file the record under the wrong parent. Double quotes ask for an exact match. The plain value is
+ * sent only when it finds that one record; otherwise the quoted one, which can miss but not mis-match.
+ */
+async function resolveParent(client: OvClient, p: ParentRef): Promise<ResolvedParent> {
+  const quoted = `"${p.key}"`;
+  const [exact, plain] = await Promise.all([keysMatching(client, p.trackorType, quoted), keysMatching(client, p.trackorType, p.key)]);
+  if (exact.length !== 1 || exact[0].trackor_key === null) {
+    const near = plain.map((r) => r.trackor_key).join(', ');
+    throw new Error(
+      exact.length > 1
+        ? `More than one ${p.trackorType} record has the key "${p.key}".`
+        : `No ${p.trackorType} record has exactly the key "${p.key}" (or the token's user can't see it).${near ? ` Similar: ${near}.` : ''}`,
+    );
+  }
+  const unique = plain.length === 1 && plain[0].trackor_id === exact[0].trackor_id;
+  return { trackor_type: p.trackorType, trackor_id: exact[0].trackor_id, trackor_key: exact[0].trackor_key, filterValue: unique ? p.key : quoted };
+}
+
+async function findDuplicates(client: OvClient, input: CreateTrackorInput): Promise<FoundRecord[]> {
+  const search = input.duplicateSearch?.trim();
+  if (!search) return [];
+  const { body } = await client.postTextWithHeaders(`${typeEndpoint(input.trackorType)}/search`, search, [
+    ['fields', 'TRACKOR_KEY'],
+    ['page', '1'],
+    ['per_page', String(DUPLICATE_SEARCH_LIMIT)],
+  ]);
+  if (!Array.isArray(body)) throw new Error('Unexpected response: expected a JSON array of trackors.');
+  return body.map(toFound).sort((a, b) => a.trackor_id - b.trackor_id);
+}
+
+function createDigest(input: CreateTrackorInput, parents: ResolvedParent[], duplicates: FoundRecord[]): string {
+  const sorted = (o: Record<string, unknown>) => Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1));
+  const payload = [
+    input.host,
+    input.trackorType,
+    sorted(input.fields),
+    sorted(input.expectAfter ?? {}),
+    parents.map((p) => [p.trackor_type, p.trackor_id]).sort(),
+    input.duplicateSearch?.trim() ?? '',
+    duplicates.map((d) => d.trackor_id),
+  ];
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/**
+ * Codes from previews that have not been used, with what each one approves. Unlike an update, the same
+ * create can run twice, so a code is random, works once, and is gone after a restart of the server.
+ */
+const pendingCreates = new Map<string, string>();
+
+export interface CreatePreview {
+  status: 'preview';
+  host: string;
+  trackor_type: string;
+  fields: Record<string, FieldValue>;
+  parents: Array<{ trackor_type: string; trackor_id: number; trackor_key: string }>;
+  expect_after?: Record<string, string>;
+  /** Records the duplicate search finds now; absent when no search was given. */
+  possible_duplicates?: FoundRecord[];
+  warnings: string[];
+  confirm_code: string;
+  next: string;
+}
+
+const publicParent = ({ trackor_type, trackor_id, trackor_key }: ResolvedParent) => ({ trackor_type, trackor_id, trackor_key });
+const parentKeyField = (p: { trackor_type: string }) => `${p.trackor_type}.TRACKOR_KEY`;
+
+export async function prepareCreate(client: OvClient, input: CreateTrackorInput & { protectedHost: boolean }): Promise<CreatePreview> {
+  const readFields = checkCreateInput(input);
+  const parents = await Promise.all((input.parents ?? []).map((p) => resolveParent(client, p)));
+  // Matches nothing, but the instance still rejects unknown or unreadable fields and wrong parent types.
+  await client.getJson(typeEndpoint(input.trackorType), [
+    ['fields', [...new Set(['TRACKOR_KEY', ...readFields, ...parents.map(parentKeyField)])].join(',')],
+    ['TRACKOR_KEY', '"no-such-key-ov-preview"'],
+    ['page', '1'],
+    ['per_page', '1'],
+  ]);
+  const duplicates = await findDuplicates(client, input);
+
+  const warnings: string[] = [];
+  if (duplicates.length) {
+    const more = duplicates.length === DUPLICATE_SEARCH_LIMIT ? ` (the first ${DUPLICATE_SEARCH_LIMIT})` : '';
+    warnings.push(`duplicate_search already finds ${duplicates.length} record(s)${more}. Check them with the user before creating another.`);
+  }
+  if (!input.duplicateSearch?.trim()) warnings.push('No duplicate_search given, so nothing was checked for an existing record.');
+  if (!parents.length) warnings.push('No parents given: the record will not be linked to any parent record.');
+  warnings.push('Rules and automations on the instance may fire (notifications, locks, new records). This tool cannot delete a record.');
+  if (input.protectedHost) warnings.push(`${input.host} is marked protected; this creates a real record once confirmed.`);
+
+  const code = randomBytes(5).toString('hex');
+  pendingCreates.set(code, createDigest(input, parents, duplicates));
+  return {
+    status: 'preview',
+    host: input.host,
+    trackor_type: input.trackorType,
+    fields: input.fields,
+    parents: parents.map(publicParent),
+    ...(input.expectAfter ? { expect_after: input.expectAfter } : {}),
+    ...(input.duplicateSearch?.trim() ? { possible_duplicates: duplicates } : {}),
+    warnings,
+    confirm_code: code,
+    next:
+      'Nothing was created. Show the user the fields, the parents and any possible duplicates. Only after they approve, ' +
+      'call again with the same arguments plus this confirm_code. The code works once.',
+  };
+}
+
+export interface CreateResult {
+  /** created_with_differences: the record EXISTS but is not as requested. unknown: it may or may not exist. */
+  status: 'created' | 'created_with_differences' | 'unknown';
+  trackor_id: number | null;
+  trackor_key: string | null;
+  host: string;
+  trackor_type: string;
+  values?: Record<string, unknown>;
+  differences?: string[];
+  /** After an unclear answer: records the duplicate search finds that were not there before. */
+  new_matches?: FoundRecord[];
+  detail: string;
+}
+
+/** Statuses that say the instance refused the request. Anything else is an unclear answer. */
+const isRefusal = (status: number) => status >= 400 && status < 500 && status !== 408;
+
+export async function createTrackor(client: OvClient, input: CreateTrackorInput & { confirmCode: string }): Promise<CreateResult> {
+  const readFields = checkCreateInput(input);
+  const approved = pendingCreates.get(input.confirmCode);
+  if (approved === undefined) {
+    throw new Error('confirm_code is unknown or was already used. Nothing was created by this call. If an earlier call used it, look for that record before running a new preview.');
+  }
+  const parents = await Promise.all((input.parents ?? []).map((p) => resolveParent(client, p)));
+  const before = await findDuplicates(client, input);
+  if (createDigest(input, parents, before) !== approved) {
+    throw new Error('confirm_code does not match: the arguments differ from the preview, or a parent or the duplicate_search result changed since then. Nothing was created. Run the preview again and get approval for it.');
+  }
+  // Used up before the write, so neither a retry nor a parallel call can create a second record.
+  if (!pendingCreates.delete(input.confirmCode)) throw new Error('confirm_code was already used. Nothing was created by this call.');
+
+  const base = { host: input.host, trackor_type: input.trackorType };
+  let created: FoundRecord;
+  try {
+    const answer = await client.postJsonForText(typeEndpoint(input.trackorType), {
+      fields: input.fields,
+      ...(parents.length ? { parents: parents.map((p) => ({ trackor_type: p.trackor_type, filter: { TRACKOR_KEY: p.filterValue } })) } : {}),
+    });
+    created = toFound(JSON.parse(answer));
+    if (!Number.isSafeInteger(created.trackor_id) || created.trackor_id <= 0) throw new Error('the answer has no TRACKOR_ID');
+  } catch (e) {
+    const reason = (e as Error).message;
+    const found = await lookForRecord(client, input, before, reason);
+    // A refusal can still follow the insert (e.g. over a parent), so a new match overrules it.
+    if (e instanceof OvHttpError && isRefusal(e.status) && !found.new_matches?.length) {
+      const firewall = e.status === 403 ? ' A 403 without a reason can also be a web firewall blocking the text.' : '';
+      throw new Error(`Nothing was created: ${reason.replace(/\.$/, "")}.${firewall} The confirm_code is used up; run the preview again after fixing it.`);
+    }
+    return { status: 'unknown', trackor_id: null, trackor_key: null, ...base, ...found };
+  }
+
+  const ids = { trackor_id: created.trackor_id, trackor_key: created.trackor_key };
+  const exists = `${input.trackorType} ${created.trackor_key ?? ''} (${created.trackor_id}) now exists. Do not create it again.`;
+  let row: Row;
+  try {
+    row = await readRow(client, input.trackorType, created.trackor_id, [...readFields, ...parents.map(parentKeyField)]);
+  } catch (e) {
+    return { status: 'created_with_differences', ...ids, ...base, differences: [`Could not read it back: ${(e as Error).message}`], detail: `${exists} Its values were not checked.` };
+  }
+  const differences = [
+    ...mismatchedFields(row.values, input.fields, input.expectAfter).map((f) => `${f} is not as expected`),
+    ...parents.filter((p) => row.values[parentKeyField(p)] !== p.trackor_key).map((p) => `Not linked to the ${p.trackor_type} parent ${p.trackor_key}`),
+  ];
+  const values: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row.values)) values[k] = shapeValue(v, 'text', CREATE_ECHO_MAX_CHARS, new Set(), k);
+  return {
+    status: differences.length ? 'created_with_differences' : 'created',
+    ...ids,
+    ...base,
+    values,
+    ...(differences.length ? { differences } : {}),
+    detail: differences.length ? `${exists} It differs from the request, possibly because of a rule. Tell the user before changing it.` : `${exists} It was read back and matches.`,
+  };
+}
+
+/** After an unclear answer, says which records appeared since the check just before the write. */
+async function lookForRecord(client: OvClient, input: CreateTrackorInput, before: FoundRecord[], reason: string): Promise<Pick<CreateResult, 'new_matches' | 'detail'>> {
+  const lead = `No clear answer (${reason}), so the record may or may not exist.`;
+  const look = 'Look for it on the instance with the user before trying again.';
+  if (!input.duplicateSearch?.trim()) return { detail: `${lead} ${look}` };
+  try {
+    const known = new Set(before.map((d) => d.trackor_id));
+    const fresh = (await findDuplicates(client, input)).filter((d) => !known.has(d.trackor_id));
+    return {
+      new_matches: fresh,
+      detail: fresh.length
+        ? `${lead} duplicate_search now finds ${fresh.length} new record(s), so it was probably created. Read it; do not create it again.`
+        : `${lead} duplicate_search finds nothing new yet, but the instance may still be working on it. ${look}`,
+    };
+  } catch (e) {
+    return { detail: `${lead} The duplicate_search failed too (${(e as Error).message}). ${look}` };
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

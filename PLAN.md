@@ -173,6 +173,7 @@ Node ≥ 18 on PATH; the SessionStart hook checks for this and gives a clear mes
 | `ov_component_submit` `{type, id}` | 3 | Builds import XML from edited files. It runs with **`is_dry_run=true` first**, shows the diff and messages, and needs explicit user confirmation before the real import |
 | `ov_trackors_read` `{trackor_type, fields, filters?, saved_filter?, search?, sort?, page?, per_page?, html?, max_chars_per_field?}` | 3a ✅ | Live record read. A filter is required (`search` takes conditions such as date ranges, v0.5.0); HTML values become plain text; results over 60K chars spill to `cache/<host>/reads/` |
 | `ov_trackors_update` `{trackor_type, trackor_ids, fields, expect_after?, confirm_code?}` | 3a ✅ | Guarded: same values on up to 200 records. The code is bound to host + type + ids + fields + the records' current values. Writes one at a time, reads each back (including fields a rule should set, `expect_after`), stops at the first surprise |
+| `ov_trackors_create` `{trackor_type, fields, parents?, duplicate_search?, expect_after?, confirm_code?}` | 3a ✅ | Guarded: one record per call. The preview resolves each parent by exact key, checks the field names and runs `duplicate_search`; its code works once. Reads the record and its parents back. An unclear answer is reported as unknown, with any new match from `duplicate_search`, never as a failure |
 | `ov_chat_read` `{trackor_id? \| chat_id?, per_page?, before_cursor?, filter_text?}` | 3a ✅ | A trackor's chat, newest first, cursor paging |
 | `ov_chat_post` `{trackor_id? \| chat_id?, text, confirm_code?}` | 3a ✅ | Guarded: the call without `confirm_code` only previews and returns a code bound to host + chat + text; the post needs that code after user approval, then reads back |
 
@@ -288,6 +289,12 @@ No tenant-specific names live in this repo.
 - [x] Real `ov_trackors_update` writes on an instance (2026-12-27): 73 approved record updates, all read
       back as expected, about 1 second per record. Selector fields accept the target's TRACKOR_KEY.
 
+- [x] v0.6.0 (2026-12-29): `ov_trackors_create`. Plain key filters match partially, so parents are resolved
+      with a quoted (exact) read, and the quoted key is sent when the plain one is ambiguous. Previews checked
+      on a live instance.
+- [ ] First real `ov_trackors_create` write. `parents` in the create call, quoted or plain, is so far only
+      known from the API spec; the read-back reports a parent that was not linked.
+
 ### Phase 3: Write paths (guarded)
 - [ ] `ov_sql_test` with a row cap.
 - [ ] `ov_component_submit`: dry run → diff + messages → explicit confirm → import → read-back.
@@ -313,4 +320,4 @@ All six were settled on 2026-10-17, and each one went with the recommendation.
 | D3 | Multi-instance credentials | **Layered.** userConfig default URL + sensitive token, then `~/.config/onevizion/hosts.json` (0600), then `OV_TOKEN_<HOST>` env. `instance.json` selects the host. |
 | D4 | Server language | **TypeScript/Node**, porting onevizion-ide's code and bundled to one committed JS file. Requires Node ≥ 18. |
 | D5 | Guide ownership | **onevizion-ide stays the source.** This repo imports the guides at a pinned commit, rewrites them for Claude, and sends fixes upstream as PRs. |
-| D6 | Write-back | **Read-only v1.** `ov_sql_test` and `ov_component_submit` come in phase 3, behind a forced dry run, a diff, explicit confirmation, and a protected-host hook. Amended 2026-11-11: `ov_chat_post` (phase 3a) is the first write, behind a preview + confirm_code. Amended 2026-12-27: `ov_trackors_update` (field values on records) works the same way. |
+| D6 | Write-back | **Read-only v1.** `ov_sql_test` and `ov_component_submit` come in phase 3, behind a forced dry run, a diff, explicit confirmation, and a protected-host hook. Amended 2026-11-11: `ov_chat_post` (phase 3a) is the first write, behind a preview + confirm_code. Amended 2026-12-27: `ov_trackors_update` (field values on records) works the same way. Amended 2026-12-29: `ov_trackors_create` (one new record) too, with a one-time code. |
