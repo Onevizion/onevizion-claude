@@ -26,7 +26,7 @@ and skills. The design and phases are in [PLAN.md](PLAN.md). Keep PLAN.md curren
 ## Rules
 - API tokens (`access:secret`) must never appear in tool output, logs, the cache, or committed files.
 - Every write needs a preview/dry run and explicit user confirmation. `ov_chat_post` does this with
-  a confirm_code bound to host + chat + text, `ov_trackors_update` with one bound to the change and the records' current values; `components/imports/run` and `sql/test` will need a
+  a confirm_code bound to host + chat + text, `ov_trackors_update` with one bound to the change and the records' current values, `ov_trackors_create` with a one-time code, because the same create can run twice; `components/imports/run` and `sql/test` will need a
   dry run too.
 - Keep this repo tenant-agnostic: it may become public. No tenant trackor types, field names or
   internal processes in code, docs or tests. Tenant-specific skills go in their own repo (e.g.

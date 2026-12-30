@@ -10,8 +10,10 @@ import { connectProject } from './project.ts';
 import {
   CHAT_POST_MAX_CHARS,
   UPDATE_MAX_RECORDS,
+  createTrackor,
   postChat,
   prepareChatPost,
+  prepareCreate,
   prepareUpdate,
   readChat,
   readTrackors,
@@ -340,6 +342,61 @@ server.registerTool(
       return result.status === 'stopped' ? { ...text(result, r.cfg.token), isError: true } : text(result, r.cfg.token);
     } catch (e) {
       return failure('Update failed', e, r.cfg);
+    }
+  },
+);
+
+server.registerTool(
+  'ov_trackors_create',
+  {
+    title: 'Create a trackor record (guarded)',
+    description:
+      'Create ONE record of a trackor type, linked to parent records, as the API token\'s user ' +
+      '(POST /api/v3/trackor_types/{type}/trackors). Two steps, always: (1) call WITHOUT confirm_code: nothing is created; ' +
+      'it finds the exact parents, checks the field names, runs duplicate_search and returns a one-time confirm_code. ' +
+      '(2) Show the user the fields, parents and possible duplicates, get their explicit approval, then call again with the ' +
+      'same arguments and the confirm_code. The record is read back. status "created_with_differences" means the record EXISTS ' +
+      'but a value or parent is not as requested; "unknown" means it may exist. Never create again after either one. ' +
+      'Rules on the instance can fire, so check what they do first. This cannot be undone here: there is no delete tool.',
+    inputSchema: {
+      trackor_type: z.string().describe('Trackor type name, e.g. "Project" (not the label).'),
+      fields: z
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+        .describe('Field-name -> value. Drop-downs take the value text; selectors the record key.'),
+      parents: z
+        .array(z.object({ trackor_type: z.string(), key: z.string().describe('Exact TRACKOR_KEY of the parent record.') }))
+        .max(10)
+        .optional()
+        .describe('Parent records to link it to, one per trackor type. Rules often need them, so include them here rather than later.'),
+      duplicate_search: z
+        .string()
+        .optional()
+        .describe('Search conditions (as in ov_trackors_read search) that would find an existing record like this one. Strongly recommended: also used to find the record if the answer is lost.'),
+      expect_after: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('Fields a rule should set on creation, with the expected value, or "*" for any non-empty value. Checked, never written.'),
+      confirm_code: z.string().optional().describe('From the preview step, only after the user approved this exact record. Works once.'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  async (a) => {
+    const r = ready();
+    if ('error' in r) return r.error;
+    const input = {
+      host: r.host,
+      trackorType: a.trackor_type,
+      fields: a.fields,
+      parents: a.parents?.map((p) => ({ trackorType: p.trackor_type, key: p.key })),
+      duplicateSearch: a.duplicate_search,
+      expectAfter: a.expect_after,
+    };
+    try {
+      if (a.confirm_code === undefined) return text(await prepareCreate(r.client, { ...input, protectedHost: r.cfg.protected }), r.cfg.token);
+      const result = await createTrackor(r.client, { ...input, confirmCode: a.confirm_code });
+      return result.status === 'unknown' ? { ...text(result, r.cfg.token), isError: true } : text(result, r.cfg.token);
+    } catch (e) {
+      return failure('Create failed', e, r.cfg);
     }
   },
 );

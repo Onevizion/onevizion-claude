@@ -5,10 +5,11 @@ A Claude Code plugin that gives Claude what the
 It provides a local, searchable copy of a OneVizion instance's DDL, Trackor schema, and REST API
 spec, plus the OneVizion PL/SQL, API, and widget coding guides.
 
-**Status:** v0.5.0. Connect and sync work, including the instance's own DB packages, rules,
+**Status:** v0.6.0. Connect and sync work, including the instance's own DB packages, rules,
 reports and widgets. v0.4.0 adds live record reads (`ov_trackors_read`), chat reads
 (`ov_chat_read`) and a guarded chat post (`ov_chat_post`, preview then confirm). v0.5.0 adds
-search conditions to record reads and a guarded field update (`ov_trackors_update`). The lookup tools
+search conditions to record reads and a guarded field update (`ov_trackors_update`). v0.6.0 adds a
+guarded record create (`ov_trackors_create`). The lookup tools
 and coding guides are next. See [PLAN.md](PLAN.md).
 
 ## Install (once per person)

@@ -8,9 +8,11 @@ import { OvClient } from '../src/http.ts';
 import {
   chatTextWarnings,
   confirmCode,
+  createTrackor,
   htmlToText,
   postChat,
   prepareChatPost,
+  prepareCreate,
   prepareUpdate,
   readChat,
   readTrackors,
@@ -273,4 +275,147 @@ test('update accepts "*" for a value the instance generates', async () => {
   const { confirm_code } = await prepareUpdate(w.client, { ...c, protectedHost: false });
   const out = await updateTrackors(w.client, { ...c, confirmCode: confirm_code });
   assert.equal(out.status, 'stopped');
+});
+
+/**
+ * Instance for creates: Owner keys match partially unless quoted, as on a real instance. `answer`
+ * replaces the reply to the POST after the record was (or, with stored: false, was not) saved.
+ */
+function creator(opts: { stored?: boolean; answer?: () => Response; linkParents?: boolean; kindAfterRule?: string } = {}) {
+  const owners = [
+    { TRACKOR_ID: 10, TRACKOR_KEY: 'Acme' },
+    { TRACKOR_ID: 11, TRACKOR_KEY: 'Acme West' },
+    { TRACKOR_ID: 12, TRACKOR_KEY: 'Globex' },
+  ];
+  const db: Array<Record<string, unknown>> = [];
+  const posts: Array<Record<string, any>> = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const base = '/api/v3/trackor_types/Widget/trackors';
+    if (url.pathname === '/api/v3/trackor_types/Owner/trackors') {
+      const f = url.searchParams.get('TRACKOR_KEY')!;
+      return json(owners.filter((o) => (f.startsWith('"') ? `"${o.TRACKOR_KEY}"` === f : o.TRACKOR_KEY.includes(f))));
+    }
+    if (url.pathname === `${base}/search`) return json(db);
+    assert.equal(url.pathname, base);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      posts.push(body);
+      const rec: Record<string, unknown> = { TRACKOR_ID: 500 + db.length, TRACKOR_KEY: `W-${db.length + 1}`, ...body.fields, W_STATE: 'New' };
+      if (opts.kindAfterRule) rec.W_KIND = opts.kindAfterRule;
+      const f = body.parents?.[0]?.filter.TRACKOR_KEY.replace(/"/g, '');
+      rec['Owner.TRACKOR_KEY'] = opts.linkParents === false ? null : (f ?? null);
+      if (opts.stored !== false) db.push(rec);
+      return opts.answer ? opts.answer() : new Response(JSON.stringify({ TRACKOR_ID: rec.TRACKOR_ID, TRACKOR_KEY: rec.TRACKOR_KEY }), { status: 201 });
+    }
+    if (url.searchParams.get('fields')!.includes('W_NOPE')) return new Response("Can't find config field, CONFIG_FIELD_NAME: [W_NOPE]", { status: 404 });
+    return json(db.filter((r) => String(r.TRACKOR_ID) === url.searchParams.get('TRACKOR_ID')));
+  }) as typeof fetch;
+  return { db, posts, client: new OvClient({ url: `https://${HOST}`, token: TOKEN, fetchImpl }) };
+}
+const widget = (key = 'Globex') => ({
+  host: HOST,
+  trackorType: 'Widget',
+  fields: { W_NAME: 'Pump', W_KIND: 'Blue' },
+  parents: [{ trackorType: 'Owner', key }],
+  expectAfter: { W_STATE: 'New' },
+  duplicateSearch: 'equal(W_NAME, "Pump")',
+});
+const approve = async (c: ReturnType<typeof creator>, input = widget()) =>
+  (await prepareCreate(c.client, { ...input, protectedHost: false })).confirm_code;
+
+test('create preview writes nothing and shows the resolved parent and possible duplicates', async () => {
+  const c = creator();
+  c.db.push({ TRACKOR_ID: 400, TRACKOR_KEY: 'W-0' });
+  const p = await prepareCreate(c.client, { ...widget(), protectedHost: true });
+  assert.deepEqual(p.parents, [{ trackor_type: 'Owner', trackor_id: 12, trackor_key: 'Globex' }]);
+  assert.deepEqual(p.possible_duplicates, [{ trackor_id: 400, trackor_key: 'W-0' }]);
+  assert.match(p.warnings[0], /already finds 1 record/);
+  assert.match(p.warnings.at(-1)!, /protected/);
+  assert.equal(c.posts.length, 0);
+});
+
+test('create preview rejects partial parent keys, unknown fields and bad input', async () => {
+  const c = creator();
+  await assert.rejects(approve(c, widget('Glob')), /exactly the key "Glob".*Similar: Globex/);
+  await assert.rejects(approve(c, widget('Acme*')), /without quotes or wildcards/);
+  await assert.rejects(approve(c, { ...widget(), fields: { W_NOPE: 'x' } as any }), /W_NOPE/);
+  await assert.rejects(approve(c, { ...widget(), parents: [...widget().parents, { trackorType: 'Owner', key: 'Acme' }] }), /only one Owner/);
+  assert.equal(c.posts.length, 0);
+});
+
+test('create posts fields and parents once, and reads the record back', async () => {
+  const c = creator();
+  const confirmCode = await approve(c);
+  const out = await createTrackor(c.client, { ...widget(), confirmCode });
+  assert.deepEqual([out.status, out.trackor_id, out.trackor_key], ['created', 500, 'W-1']);
+  assert.deepEqual(c.posts, [{ fields: { W_NAME: 'Pump', W_KIND: 'Blue' }, parents: [{ trackor_type: 'Owner', filter: { TRACKOR_KEY: 'Globex' } }] }]);
+  await assert.rejects(createTrackor(c.client, { ...widget(), confirmCode }), /already used/);
+  assert.equal(c.posts.length, 1);
+});
+
+test('create sends a quoted parent key when the plain one matches several records', async () => {
+  const c = creator();
+  const out = await createTrackor(c.client, { ...widget('Acme'), confirmCode: await approve(c, widget('Acme')) });
+  assert.equal(out.status, 'created');
+  assert.deepEqual(c.posts[0].parents[0].filter, { TRACKOR_KEY: '"Acme"' });
+});
+
+test('create lets only one of two parallel calls through', async () => {
+  const c = creator();
+  const confirmCode = await approve(c);
+  const runs = await Promise.allSettled([1, 2].map(() => createTrackor(c.client, { ...widget(), confirmCode })));
+  assert.deepEqual(runs.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(c.posts.length, 1);
+});
+
+test('create refuses changed arguments and a duplicate that appeared since the preview', async () => {
+  const c = creator();
+  const confirmCode = await approve(c);
+  await assert.rejects(createTrackor(c.client, { ...widget(), fields: { W_NAME: 'Valve', W_KIND: 'Blue' }, confirmCode }), /does not match/);
+  await assert.rejects(createTrackor(c.client, { ...widget('Acme'), confirmCode }), /does not match/);
+  c.db.push({ TRACKOR_ID: 401, TRACKOR_KEY: 'W-X' });
+  await assert.rejects(createTrackor(c.client, { ...widget(), confirmCode }), /duplicate_search result changed/);
+  assert.equal(c.posts.length, 0);
+});
+
+test('create reports a record that exists but lost its parent or a value', async () => {
+  const c = creator({ linkParents: false, kindAfterRule: 'Red' });
+  const out = await createTrackor(c.client, { ...widget(), confirmCode: await approve(c) });
+  assert.equal(out.status, 'created_with_differences');
+  assert.equal(out.trackor_id, 500);
+  assert.deepEqual(out.differences, ['W_KIND is not as expected', 'Not linked to the Owner parent Globex']);
+  assert.match(out.detail, /^Widget W-1 \(500\) now exists\. Do not create it again/);
+});
+
+test('create looks for the record when the answer is unclear', async () => {
+  const lost = () => { throw new Error('socket hang up'); };
+  const saved = creator({ answer: lost });
+  const a = await createTrackor(saved.client, { ...widget(), confirmCode: await approve(saved) });
+  assert.equal(a.status, 'unknown');
+  assert.deepEqual(a.new_matches, [{ trackor_id: 500, trackor_key: 'W-1' }]);
+  assert.match(a.detail, /probably created/);
+
+  const failed = creator({ stored: false, answer: () => new Response('A rule failed', { status: 500 }) });
+  const b = await createTrackor(failed.client, { ...widget(), confirmCode: await approve(failed) });
+  assert.deepEqual([b.status, b.new_matches], ['unknown', []]);
+  assert.match(b.detail, /A rule failed.*may or may not exist.*nothing new yet/);
+
+  const odd = creator({ answer: () => new Response('<html>ok</html>', { status: 200 }) });
+  const { duplicateSearch: _, ...noSearch } = widget();
+  const code = (await prepareCreate(odd.client, { ...noSearch, protectedHost: false })).confirm_code;
+  const d = await createTrackor(odd.client, { ...noSearch, confirmCode: code });
+  assert.deepEqual([d.status, d.new_matches], ['unknown', undefined]);
+});
+
+test('create says nothing was created when the instance refuses the request', async () => {
+  const c = creator({ stored: false, answer: () => new Response('<html>blocked</html>', { status: 403 }) });
+  await assert.rejects(createTrackor(c.client, { ...widget(), confirmCode: await approve(c) }), /Nothing was created: .*403.*web firewall/);
+});
+
+test('create does not claim that nothing was created when a refused request left a record behind', async () => {
+  const c = creator({ answer: () => new Response('Parent not found', { status: 404 }) });
+  const out = await createTrackor(c.client, { ...widget(), confirmCode: await approve(c) });
+  assert.equal(out.status, 'unknown');
+  assert.deepEqual(out.new_matches, [{ trackor_id: 500, trackor_key: 'W-1' }]);
 });
